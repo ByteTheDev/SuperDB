@@ -149,7 +149,7 @@ int main(void) {
     CHECK(expect(ctx, &s, "SCAN xyz", "-ERR invalid cursor\r\n"), "SCAN rejects a bad cursor");
 
     /* ---- admin ---- */
-    CHECK(contains(ctx, &s, "INFO", "superdb_version:2.0.0"), "INFO has version");
+    CHECK(contains(ctx, &s, "INFO", "superdb_version:2.1.0"), "INFO has version");
     CHECK(contains(ctx, &s, "INFO", "keys:"), "INFO has keys");
     CHECK(contains(ctx, &s, "INFO", "cmdstat_get:calls="), "INFO has command stats");
     CHECK(contains(ctx, &s, "COMMAND", "*"), "COMMAND lists commands");

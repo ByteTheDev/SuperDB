@@ -105,3 +105,27 @@ superdb assoc [--uninstall]  # register *.sdb
 
 See `docs/VSCODE.md` for the editor side and `tools/` for full
 installers (`install.sh`, `install.bat`).
+
+## Install on this machine + Windows service
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\install.ps1 -Build            # per-user, no admin
+powershell -ExecutionPolicy Bypass -File tools\install.ps1 -Build -Service   # + Windows service (Administrator)
+```
+
+Installs `superdb.exe`, `superdb-server.exe`, `superdb-cli.exe` to
+`%LOCALAPPDATA%\Programs\SuperDB\bin`, adds that folder to the user PATH,
+associates `.sdb`, and writes `uninstall.ps1` next to the binaries.
+
+```sh
+superdb --db C:\path\data.sdb service install   # Administrator: registers "SuperDB" (auto-start, restarts on crash)
+superdb service start | stop | status
+superdb service uninstall                       # Administrator
+```
+
+The service runs `superdb-server.exe --service --db <absolute path>`. The
+data file is fixed at install time (`--db`, default `./superdb.sdb` resolved
+to an absolute path; `install.ps1 -Service` uses `<install>\data\superdb.sdb`).
+Remove with `uninstall.ps1` in the install folder. It removes the service,
+the PATH entry and the `.sdb` association; `-KeepData` removes only `bin\`
+and leaves the rest of the install folder (including `data\`).

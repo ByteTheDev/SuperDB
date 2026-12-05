@@ -1674,6 +1674,57 @@ static int cmd_shell(int argc, char **argv) {
 
 /* ---------------- help / version ---------------- */
 
+/* ---- service: run superdb-server as a Windows service (sc.exe) -------- */
+#define SERVICE_NAME "SuperDB"
+
+static int cmd_service(int argc, char **argv) {
+#ifndef _WIN32
+    (void)argc; (void)argv;
+    warnmsg("service: Windows only for now (use `superdb serve --daemon` on this OS)");
+    return 1;
+#else
+    char server[4096], dbabs[4096], cmd[16384];
+    const char *sub, *dbp, *host;
+    int port;
+    if (argc < 1) { warnmsg("usage: superdb service install|uninstall|start|stop|status"); return 2; }
+    sub = argv[0];
+    if (argc > 1) { warnmsg("usage: superdb service install|uninstall|start|stop|status"); return 2; }
+
+    if (streq(sub, "install")) {
+        dbp = resolve_db();
+        host = resolve_host();
+        port = resolve_port();
+        find_helper("superdb-server", server, sizeof server);
+        if (!_fullpath(server, server, sizeof server)) { warnmsg("cannot resolve server path"); return 1; }
+        /* Services run from System32, so the db path must be absolute. */
+        if (!_fullpath(dbabs, dbp, sizeof dbabs)) { warnmsg("cannot resolve db path"); return 1; }
+        snprintf(cmd, sizeof cmd,
+                 "sc create " SERVICE_NAME " binPath= \"\\\"%s\\\" --service --db \\\"%s\\\" --host %s --port %d\""
+                 " start= auto DisplayName= \"SuperDB Server\"",
+                 server, dbabs, host, port);
+        if (system(cmd) != 0) { warnmsg("install failed (run the terminal as Administrator; service may already exist)"); return 1; }
+        snprintf(cmd, sizeof cmd,
+                 "sc description " SERVICE_NAME " \"SuperDB key-value server (local-first)\" >nul");
+        system(cmd);
+        /* restart automatically on crash: 5s, 5s, 30s; reset counter after a day */
+        system("sc failure " SERVICE_NAME " reset= 86400 actions= restart/5000/restart/5000/restart/30000 >nul");
+        printf("installed service '%s' (start= auto). Start it with: superdb service start\n", SERVICE_NAME);
+        return 0;
+    }
+    if (streq(sub, "uninstall")) {
+        system("sc stop " SERVICE_NAME " >nul 2>nul");
+        if (system("sc delete " SERVICE_NAME " >nul") != 0) { warnmsg("uninstall failed (not installed, or not Administrator)"); return 1; }
+        printf("removed service '%s'\n", SERVICE_NAME);
+        return 0;
+    }
+    if (streq(sub, "start")) return system("sc start " SERVICE_NAME) == 0 ? 0 : 1;
+    if (streq(sub, "stop"))  return system("sc stop " SERVICE_NAME) == 0 ? 0 : 1;
+    if (streq(sub, "status")) return system("sc query " SERVICE_NAME) == 0 ? 0 : 1;
+    warnmsg("usage: superdb service install|uninstall|start|stop|status");
+    return 2;
+#endif
+}
+
 static void usage(void) {
     printf(
         "superdb %s — project manager + offline toolkit for SuperDB\n"
@@ -1696,6 +1747,9 @@ static void usage(void) {
         "Server lifecycle:\n"
         "  serve [--daemon]     run superdb-server in the foreground\n"
         "  start | stop | status | logs [--lines N] | shell\n"
+        "  service install|uninstall|start|stop|status\n"
+        "                       Windows service (auto-start, restart on crash);\n"
+        "                       install/uninstall need an Administrator terminal\n"
         "\n"
         "Environment:\n"
         "  doctor               checklist: binaries, config, db, server, assoc\n"
@@ -1733,6 +1787,7 @@ static int dispatch(int argc, char **argv) {
     if (streq(cmd, "install")) return cmd_install(argc, argv);
     if (streq(cmd, "serve")) return cmd_serve(argc, argv);
     if (streq(cmd, "start")) return cmd_start(argc, argv);
+    if (streq(cmd, "service")) return cmd_service(argc, argv);
     if (streq(cmd, "stop")) return cmd_stop(argc, argv);
     if (streq(cmd, "status")) return cmd_status(argc, argv);
     if (streq(cmd, "logs")) return cmd_logs(argc, argv);
