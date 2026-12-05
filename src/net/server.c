@@ -18,6 +18,7 @@
 
 #ifndef _WIN32
 #  include <sys/socket.h>
+#  include <netinet/tcp.h>
 #endif
 
 #define CLIENT_BUF_MAX (8u * 1024u * 1024u)
@@ -47,26 +48,38 @@ static int send_text(sdb_sock_t fd, const char *s) {
 
 /* Executes every complete request in the buffer. Returns 1 to close the
  * connection (QUIT, SHUTDOWN, protocol error or failed send). */
-static int drain(conn_t *c, char **bufp, size_t *lenp, size_t *capp) {
+static int drain(conn_t *c, char **bufp, size_t *lenp, size_t *offp, size_t *capp) {
     for (;;) {
         char **argv = NULL; size_t *arglen = NULL;
-        int argc = 0, r, quit = 0, queued;
+        int argc = 0, r = 0, quit = 0, queued;
         size_t consumed = 0;
         sbuf_t out;
-        if (*lenp == 0) return 0;
-        if ((*bufp)[0] == '*')
-            r = sdb_parse_resp(*bufp, *lenp, &argv, &arglen, &argc, &consumed);
-        else if (memchr(*bufp, '\n', *lenp))
-            r = sdb_parse_inline(*bufp, *lenp, &argv, &arglen, &argc, &consumed);
-        else
-            return 0;                       /* need more bytes */
+        if (*offp >= *lenp) {
+            if (*offp > 0) { *lenp = 0; *offp = 0; }
+            return 0;
+        }
+        {
+            size_t avail = *lenp - *offp;
+            char *base = *bufp + *offp;
+            if (base[0] == '*')
+                r = sdb_parse_resp(base, avail, &argv, &arglen, &argc, &consumed);
+            else if (memchr(base, '\n', avail))
+                r = sdb_parse_inline(base, avail, &argv, &arglen, &argc, &consumed);
+            else
+                return 0;                       /* need more bytes */
+        }
         if (r == 0) { sdb_free_argv(argv, arglen, argc); return 0; }
         if (r < 0) {
             send_text(c->fd, "-ERR protocol error\r\n");
             return 1;
         }
-        memmove(*bufp, *bufp + consumed, *lenp - consumed);
-        *lenp -= consumed;
+        *offp += consumed;
+        if (*offp > *capp / 2) {
+            size_t rem = *lenp - *offp;
+            if (rem > 0) memmove(*bufp, *bufp + *offp, rem);
+            *lenp = rem;
+            *offp = 0;
+        }
         (void)capp;
         if (argc == 0) { sdb_free_argv(argv, arglen, argc); continue; }
 
@@ -85,7 +98,7 @@ static int drain(conn_t *c, char **bufp, size_t *lenp, size_t *capp) {
 static void conn_main(void *arg) {
     conn_t *c = (conn_t*)arg;
     char *buf = NULL;
-    size_t len = 0, cap = 0;
+    size_t len = 0, off = 0, cap = 0;
     for (;;) {
         char tmp[16384];
         long n = sdb_net_recv(c->fd, tmp, sizeof tmp);
@@ -103,7 +116,7 @@ static void conn_main(void *arg) {
         }
         memcpy(buf + len, tmp, (size_t)n);
         len += (size_t)n;
-        close_now = drain(c, &buf, &len, &cap);
+        close_now = drain(c, &buf, &len, &off, &cap);
         if (close_now) break;
     }
     free(buf);
@@ -152,7 +165,79 @@ static void usage(const char *prog) {
         "Password can also come from the SUPERDB_PASSWORD environment variable.\n", prog);
 }
 
+#ifdef _WIN32
+/* ---- Windows service mode (`superdb-server --service`) ----------------
+ * Started by the Service Control Manager (see `superdb service install`).
+ * The SCM handshake is handled here; the server loop itself is unchanged.
+ * STOP/SHUTDOWN requests a graceful shutdown through the same flag the
+ * loop already polls. */
+#include <windows.h>
+
+#define SVC_NAME "SuperDB"
+
+static int g_svc_argc;
+static char **g_svc_argv;
+static int g_svc_rc;
+static SERVICE_STATUS_HANDLE g_svc_handle;
+
+static void svc_report(DWORD state, DWORD win32_code, DWORD specific_code) {
+    SERVICE_STATUS st;
+    memset(&st, 0, sizeof st);
+    st.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
+    st.dwCurrentState = state;
+    st.dwControlsAccepted = (state == SERVICE_RUNNING) ? (SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN) : 0;
+    st.dwWin32ExitCode = win32_code;
+    st.dwServiceSpecificExitCode = specific_code;
+    st.dwWaitHint = (state == SERVICE_STOP_PENDING) ? 15000 : 0;
+    SetServiceStatus(g_svc_handle, &st);
+}
+
+static void WINAPI svc_ctrl(DWORD code) {
+    if (code == SERVICE_CONTROL_STOP || code == SERVICE_CONTROL_SHUTDOWN) {
+        svc_report(SERVICE_STOP_PENDING, NO_ERROR, 0);
+        if (g_ctx) sdb_ctx_request_shutdown(g_ctx);
+    }
+}
+
+static int server_run(int argc, char **argv);
+
+static void WINAPI svc_main(DWORD argc, LPSTR *argv) {
+    (void)argc; (void)argv;
+    g_svc_handle = RegisterServiceCtrlHandlerA(SVC_NAME, svc_ctrl);
+    if (!g_svc_handle) return;
+    svc_report(SERVICE_START_PENDING, NO_ERROR, 0);
+    svc_report(SERVICE_RUNNING, NO_ERROR, 0);
+    g_svc_rc = server_run(g_svc_argc, g_svc_argv);
+    svc_report(SERVICE_STOPPED, g_svc_rc ? ERROR_SERVICE_SPECIFIC_ERROR : NO_ERROR, (DWORD)g_svc_rc);
+}
+#endif
+
 int main(int argc, char **argv) {
+#ifdef _WIN32
+    {
+        int i;
+        for (i = 1; i < argc; i++) {
+            if (strcmp(argv[i], "--service") == 0) {
+                SERVICE_TABLE_ENTRYA table[2];
+                memset(table, 0, sizeof table);
+                table[0].lpServiceName = (LPSTR)SVC_NAME;
+                table[0].lpServiceProc = svc_main;
+                g_svc_argc = argc;
+                g_svc_argv = argv;
+                if (!StartServiceCtrlDispatcherA(table)) {
+                    fprintf(stderr, "--service must be started by the Service Control Manager\n"
+                                    "(use `superdb service install`, or run without --service)\n");
+                    return 1;
+                }
+                return g_svc_rc;
+            }
+        }
+    }
+#endif
+    return server_run(argc, argv);
+}
+
+static int server_run(int argc, char **argv) {
     const char *dbpath = "./superdb.sdb";
     const char *host = "127.0.0.1";
     const char *password = getenv("SUPERDB_PASSWORD");
@@ -176,6 +261,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--slowlog-us") == 0 && i + 1 < argc) slowlog_us = atoll(argv[++i]);
         else if (strcmp(argv[i], "--replicaof") == 0 && i + 1 < argc) replicaof = argv[++i];
         else if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--verbose") == 0) { /* accepted for compatibility */ }
+        else if (strcmp(argv[i], "--service") == 0) { /* Windows SCM mode, handled in main() */ }
         else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) { usage(argv[0]); return 0; }
         else { usage(argv[0]); return 1; }
     }
@@ -232,6 +318,12 @@ int main(int argc, char **argv) {
             conn_t *c;
             int full;
             if (cfd == SDB_SOCK_INVALID) continue;
+#if defined(TCP_NODELAY) && defined(IPPROTO_TCP)
+            {
+                int one = 1;
+                setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, (const char*)&one, sizeof one);
+            }
+#endif
             sdb_mutex_lock(&reg.mu);
             full = reg.count >= max_clients;
             sdb_mutex_unlock(&reg.mu);
