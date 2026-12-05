@@ -232,6 +232,134 @@ void superdb_free_items(superdb_items_t *it) {
 
 /* ---------------- strings ---------------- */
 
+int superdb_set_opts(superdb_t *db, const char *key, const void *val, size_t vlen,
+                     int64_t ttl_ms, int flags, void **old, size_t *old_len) {
+    sdb_entry_t *e;
+    size_t klen;
+    int64_t expire_at = 0;
+    void *prev = NULL;
+    size_t pn = 0;
+    int rc = 1;
+    if (old) *old = NULL;
+    if (old_len) *old_len = 0;
+    if (!db || !key_ok(key) || (vlen && !val) || vlen > SDB_MAX_VAL || ttl_ms < 0 ||
+        ((flags & SUPERDB_NX) && (flags & SUPERDB_XX))) {
+        sdb_set_err(db, "bad arguments");
+        return SUPERDB_ERR;
+    }
+    klen = strlen(key);
+    sdb_lock(db);
+    e = live_locked(db, key, klen, sdb_hash_len(key, klen));
+    if (e && old) {
+        if (e->type != SDB_T_STRING) { sdb_unlock(db); return wrongtype(db); }
+        prev = dup_bytes(e->val, e->vlen);
+        if (!prev) { sdb_set_err(db, "out of memory"); sdb_unlock(db); return SUPERDB_ERR; }
+        pn = e->vlen;
+    }
+    if (((flags & SUPERDB_NX) && e) || ((flags & SUPERDB_XX) && !e)) {
+        rc = 0;
+    } else {
+        if (ttl_ms > 0) expire_at = sdb_now_ms() + ttl_ms;
+        else if ((flags & SUPERDB_KEEPTTL) && e) expire_at = e->expire_at;
+        if (write_locked(db, SDB_OP_SET, expire_at, key, klen, val, vlen) != 0) rc = SUPERDB_ERR;
+        sdb_maybe_compact_locked(db);
+    }
+    sdb_unlock(db);
+    if (rc == SUPERDB_ERR) { free(prev); return rc; }
+    if (old) *old = prev;
+    if (old_len) *old_len = pn;
+    return rc;
+}
+
+int superdb_mset(superdb_t *db, size_t n, const char *const *keys,
+                 const void *const *vals, const size_t *vlens) {
+    size_t i;
+    int started, rc = 0;
+    if (!db || n == 0 || !keys || !vals || !vlens) return SUPERDB_ERR;
+    for (i = 0; i < n; i++)
+        if (!key_ok(keys[i]) || (vlens[i] && !vals[i]) || vlens[i] > SDB_MAX_VAL) {
+            sdb_set_err(db, "bad key or value");
+            return SUPERDB_ERR;
+        }
+    sdb_lock(db);
+    started = sdb_tx_begin_locked(db);
+    if (started < 0) { sdb_unlock(db); return SUPERDB_ERR; }
+    for (i = 0; i < n && rc == 0; i++)
+        if (write_locked(db, SDB_OP_SET, 0, keys[i], strlen(keys[i]), vals[i], vlens[i]) != 0)
+            rc = SUPERDB_ERR;
+    sdb_tx_end_locked(db, started);
+    sdb_maybe_compact_locked(db);
+    sdb_unlock(db);
+    return rc;
+}
+
+int64_t superdb_append(superdb_t *db, const char *key, const void *val, size_t vlen) {
+    sdb_entry_t *e;
+    size_t klen, have;
+    char *joined;
+    int64_t n = SUPERDB_ERR;
+    if (!db || !key_ok(key) || (vlen && !val) || vlen > SDB_MAX_VAL) return SUPERDB_ERR;
+    klen = strlen(key);
+    sdb_lock(db);
+    e = live_locked(db, key, klen, sdb_hash_len(key, klen));
+    if (e && e->type != SDB_T_STRING) { sdb_unlock(db); return wrongtype(db); }
+    have = e ? e->vlen : 0;
+    if (have + vlen > SDB_MAX_VAL) {
+        sdb_set_err(db, "value too large");
+        sdb_unlock(db);
+        return SUPERDB_ERR;
+    }
+    joined = (char*)malloc(have + vlen + 1);
+    if (!joined) { sdb_set_err(db, "out of memory"); sdb_unlock(db); return SUPERDB_ERR; }
+    if (have) memcpy(joined, e->val, have);
+    if (vlen) memcpy(joined + have, val, vlen);
+    if (write_locked(db, SDB_OP_SET, e ? e->expire_at : 0, key, klen, joined, have + vlen) == 0)
+        n = (int64_t)(have + vlen);
+    free(joined);
+    sdb_maybe_compact_locked(db);
+    sdb_unlock(db);
+    return n;
+}
+
+int64_t superdb_strlen(superdb_t *db, const char *key) {
+    sdb_entry_t *e;
+    size_t klen;
+    int64_t n = 0;
+    if (!db || !key_ok(key)) return SUPERDB_ERR;
+    klen = strlen(key);
+    sdb_lock(db);
+    e = live_locked(db, key, klen, sdb_hash_len(key, klen));
+    if (e && e->type != SDB_T_STRING) { sdb_unlock(db); return wrongtype(db); }
+    if (e) n = (int64_t)e->vlen;
+    sdb_unlock(db);
+    return n;
+}
+
+int superdb_getdel(superdb_t *db, const char *key, void **out, size_t *out_len) {
+    sdb_entry_t *e;
+    size_t klen;
+    uint64_t h;
+    void *copy;
+    if (out) *out = NULL;
+    if (out_len) *out_len = 0;
+    if (!db || !key_ok(key) || !out) return SUPERDB_ERR;
+    klen = strlen(key);
+    h = sdb_hash_len(key, klen);
+    sdb_lock(db);
+    e = live_locked(db, key, klen, h);
+    if (!e) { db->misses++; sdb_unlock(db); return 0; }
+    if (e->type != SDB_T_STRING) { sdb_unlock(db); return wrongtype(db); }
+    db->hits++;
+    copy = dup_bytes(e->val, e->vlen);
+    if (!copy) { sdb_set_err(db, "out of memory"); sdb_unlock(db); return SUPERDB_ERR; }
+    if (out_len) *out_len = e->vlen;
+    *out = copy;
+    drop_locked(db, key, klen, h);
+    sdb_maybe_compact_locked(db);
+    sdb_unlock(db);
+    return 1;
+}
+
 int superdb_set(superdb_t *db, const char *key, const void *val, size_t vlen) {
     return superdb_set_ex(db, key, val, vlen, 0);
 }
@@ -511,6 +639,11 @@ int64_t superdb_incr(superdb_t *db, const char *key, int64_t by, int *ok) {
             return 0;
         }
         expire_at = e->expire_at; /* preserve TTL */
+    }
+    if ((by > 0 && cur > INT64_MAX - by) || (by < 0 && cur < INT64_MIN - by)) {
+        sdb_set_err(db, "increment or decrement would overflow");
+        sdb_unlock(db);
+        return 0;
     }
     cur += by;
     n = snprintf(numbuf, sizeof numbuf, "%" PRId64, cur);
@@ -939,6 +1072,52 @@ int superdb_hgetall(superdb_t *db, const char *key, superdb_items_t *out) {
     return 0;
 }
 
+int superdb_hincrby(superdb_t *db, const char *key, const void *field, size_t flen,
+                    int64_t by, int64_t *result) {
+    sdb_entry_t *e;
+    sdb_fent_t *f;
+    sdb_buf_t b = {NULL, 0, 0};
+    size_t klen;
+    int64_t cur = 0;
+    char num[32];
+    int n, rc = SUPERDB_ERR;
+    if (!db || !key_ok(key) || (flen && !field) || flen > SDB_MAX_KEY) return SUPERDB_ERR;
+    klen = strlen(key);
+    sdb_lock(db);
+    e = live_locked(db, key, klen, sdb_hash_len(key, klen));
+    if (e && e->type != SDB_T_HASH) { sdb_unlock(db); return wrongtype(db); }
+    f = e ? sdb_ht_find((sdb_htab_t*)e->coll, field, flen) : NULL;
+    if (f) {
+        char *end = NULL;
+        if (f->vl == 0 || f->vl >= sizeof num) goto not_int;
+        memcpy(num, f->v, f->vl);
+        num[f->vl] = '\0';
+        errno = 0;
+        cur = strtoll(num, &end, 10);
+        if (errno != 0 || end != num + f->vl) goto not_int;
+    }
+    if ((by > 0 && cur > INT64_MAX - by) || (by < 0 && cur < INT64_MIN - by)) {
+        sdb_set_err(db, "increment or decrement would overflow");
+        sdb_unlock(db);
+        return SUPERDB_ERR;
+    }
+    cur += by;
+    n = snprintf(num, sizeof num, "%" PRId64, cur);
+    if (sdb_pack_hset(&b, field, flen, num, (size_t)n) == 0 &&
+        write_locked(db, SDB_OP_HSET, e ? e->expire_at : 0, key, klen, b.p, b.n) == 0) {
+        if (result) *result = cur;
+        rc = 0;
+    }
+    sdb_buf_free(&b);
+    sdb_maybe_compact_locked(db);
+    sdb_unlock(db);
+    return rc;
+not_int:
+    sdb_set_err(db, "hash value is not an integer");
+    sdb_unlock(db);
+    return SUPERDB_ERR;
+}
+
 /* ---------------- sets ---------------- */
 
 int superdb_sadd(superdb_t *db, const char *key, const void *member, size_t mlen) {
@@ -1043,6 +1222,289 @@ int superdb_smembers(superdb_t *db, const char *key, superdb_items_t *out) {
     }
     sdb_unlock(db);
     return 0;
+}
+
+/* ---------------- sorted sets ---------------- */
+
+/* Looks up a live sorted set. Returns 0 with *out set (NULL if missing). */
+static int zset_locked(superdb_t *db, const char *key, size_t klen, sdb_entry_t **out) {
+    sdb_entry_t *e = live_locked(db, key, klen, sdb_hash_len(key, klen));
+    *out = e;
+    return e && e->type != SDB_T_ZSET ? wrongtype(db) : 0;
+}
+
+static int zargs_ok(const char *key, const void *m, size_t ml) {
+    return key_ok(key) && (!ml || m) && ml <= SDB_MAX_KEY;
+}
+
+static int zwrite_locked(superdb_t *db, const sdb_entry_t *e, const char *key, size_t klen,
+                         double score, const void *m, size_t ml) {
+    sdb_buf_t b = {NULL, 0, 0};
+    int rc = SUPERDB_ERR;
+    if (sdb_pack_zadd(&b, score, m, ml) == 0 &&
+        write_locked(db, SDB_OP_ZADD, e ? e->expire_at : 0, key, klen, b.p, b.n) == 0)
+        rc = 0;
+    sdb_buf_free(&b);
+    return rc;
+}
+
+int superdb_zadd(superdb_t *db, const char *key, double score,
+                 const void *member, size_t mlen, int flags) {
+    sdb_entry_t *e;
+    sdb_fent_t *f;
+    size_t klen;
+    int rc;
+    if (!db || !zargs_ok(key, member, mlen)) return SUPERDB_ERR;
+    if (score != score) { sdb_set_err(db, "score is not a number"); return SUPERDB_ERR; }
+    klen = strlen(key);
+    sdb_lock(db);
+    rc = zset_locked(db, key, klen, &e);
+    if (rc == 0) {
+        f = e ? sdb_ht_find(((sdb_zset_t*)e->coll)->h, member, mlen) : NULL;
+        if (!((flags & SUPERDB_NX) && f) && !((flags & SUPERDB_XX) && !f) &&
+            !(f && sdb_zent_score(f) == score)) {
+            int added = f ? 2 : 1;
+            rc = zwrite_locked(db, e, key, klen, score, member, mlen);
+            if (rc == 0) rc = added;
+            sdb_maybe_compact_locked(db);
+        }
+    }
+    sdb_unlock(db);
+    return rc;
+}
+
+int superdb_zincrby(superdb_t *db, const char *key, double by,
+                    const void *member, size_t mlen, double *result) {
+    sdb_entry_t *e;
+    sdb_fent_t *f;
+    size_t klen;
+    double score;
+    int rc;
+    if (!db || !zargs_ok(key, member, mlen)) return SUPERDB_ERR;
+    klen = strlen(key);
+    sdb_lock(db);
+    rc = zset_locked(db, key, klen, &e);
+    if (rc == 0) {
+        f = e ? sdb_ht_find(((sdb_zset_t*)e->coll)->h, member, mlen) : NULL;
+        score = (f ? sdb_zent_score(f) : 0.0) + by;
+        if (score != score) {
+            sdb_set_err(db, "resulting score is not a number");
+            rc = SUPERDB_ERR;
+        } else {
+            if (!f || sdb_zent_score(f) != score)
+                rc = zwrite_locked(db, e, key, klen, score, member, mlen);
+            if (rc == 0 && result) *result = score;
+            sdb_maybe_compact_locked(db);
+        }
+    }
+    sdb_unlock(db);
+    return rc;
+}
+
+int superdb_zrem(superdb_t *db, const char *key, const void *member, size_t mlen) {
+    sdb_entry_t *e;
+    size_t klen;
+    int rc;
+    if (!db || !zargs_ok(key, member, mlen)) return SUPERDB_ERR;
+    klen = strlen(key);
+    sdb_lock(db);
+    rc = zset_locked(db, key, klen, &e);
+    if (rc == 0 && e && sdb_ht_find(((sdb_zset_t*)e->coll)->h, member, mlen)) {
+        rc = write_locked(db, SDB_OP_ZREM, e->expire_at, key, klen, member, mlen) == 0
+                 ? 1 : SUPERDB_ERR;
+        sdb_maybe_compact_locked(db);
+    }
+    sdb_unlock(db);
+    return rc;
+}
+
+/* Shared by zscore/zrank: finds a member; 1 found, 0 missing. */
+static int zfind(superdb_t *db, const char *key, const void *member, size_t mlen,
+                 int reverse, double *score, int64_t *rank) {
+    sdb_entry_t *e;
+    sdb_zset_t *z;
+    sdb_fent_t *f = NULL;
+    size_t klen;
+    int rc;
+    if (!db || !zargs_ok(key, member, mlen)) return SUPERDB_ERR;
+    klen = strlen(key);
+    sdb_lock(db);
+    rc = zset_locked(db, key, klen, &e);
+    if (rc == 0) {
+        z = e ? (sdb_zset_t*)e->coll : NULL;
+        if (z) f = sdb_ht_find(z->h, member, mlen);
+        if (f) {
+            if (score) *score = sdb_zent_score(f);
+            if (rank) {
+                size_t r = sdb_zset_rank(z, f);
+                *rank = (int64_t)(reverse ? z->h->count - 1 - r : r);
+            }
+            db->hits++;
+            rc = 1;
+        } else db->misses++;
+    }
+    sdb_unlock(db);
+    return rc;
+}
+
+int superdb_zscore(superdb_t *db, const char *key, const void *member, size_t mlen,
+                   double *score) {
+    return zfind(db, key, member, mlen, 0, score, NULL);
+}
+
+int superdb_zrank(superdb_t *db, const char *key, const void *member, size_t mlen,
+                  int reverse, int64_t *rank) {
+    return zfind(db, key, member, mlen, reverse, NULL, rank);
+}
+
+int64_t superdb_zcard(superdb_t *db, const char *key) {
+    sdb_entry_t *e;
+    size_t klen;
+    int64_t n;
+    if (!db || !key_ok(key)) return SUPERDB_ERR;
+    klen = strlen(key);
+    sdb_lock(db);
+    n = zset_locked(db, key, klen, &e);
+    if (n == 0 && e) n = (int64_t)((sdb_zset_t*)e->coll)->h->count;
+    sdb_unlock(db);
+    return n;
+}
+
+/* Copies n members starting at ascending index first, walking up or down. */
+static int zcollect(const sdb_zset_t *z, size_t first, size_t n, int reverse,
+                    superdb_items_t *out, double **scores) {
+    size_t i;
+    double *sc = NULL;
+    out->items = (void**)calloc(n, sizeof(void*));
+    out->lens = (size_t*)calloc(n, sizeof(size_t));
+    if (scores) sc = (double*)malloc(n * sizeof *sc);
+    if (!out->items || !out->lens || (scores && !sc)) goto oom;
+    for (i = 0; i < n; i++) {
+        const sdb_znode_t *x = sdb_zset_at(z, reverse ? first - i : first + i);
+        out->items[i] = dup_bytes(x->m->f, x->m->fl);
+        if (!out->items[i]) goto oom;
+        out->lens[i] = x->m->fl;
+        out->count++;
+        if (sc) sc[i] = x->score;
+    }
+    if (scores) *scores = sc;
+    return 0;
+oom:
+    free(sc);
+    superdb_free_items(out);
+    return SUPERDB_ERR;
+}
+
+int superdb_zrange(superdb_t *db, const char *key, int64_t start, int64_t stop,
+                   int reverse, superdb_items_t *out, double **scores) {
+    sdb_entry_t *e;
+    size_t klen;
+    int rc;
+    if (scores) *scores = NULL;
+    if (!out) return SUPERDB_ERR;
+    out->items = NULL; out->lens = NULL; out->count = 0;
+    if (!db || !key_ok(key)) return SUPERDB_ERR;
+    klen = strlen(key);
+    sdb_lock(db);
+    rc = zset_locked(db, key, klen, &e);
+    if (rc == 0 && e) {
+        const sdb_zset_t *z = (const sdb_zset_t*)e->coll;
+        int64_t len = (int64_t)z->h->count;
+        int64_t s = start < 0 ? len + start : start;
+        int64_t t = stop < 0 ? len + stop : stop;
+        if (s < 0) s = 0;
+        if (t >= len) t = len - 1;
+        if (s <= t && s < len)
+            rc = zcollect(z, (size_t)(reverse ? len - 1 - s : s), (size_t)(t - s + 1),
+                          reverse, out, scores);
+    }
+    sdb_unlock(db);
+    return rc;
+}
+
+/* Ascending index window [*lo, *hi) of the members inside a score range. */
+static void zwindow(const sdb_zset_t *z, double min, int minex, double max, int maxex,
+                    size_t *lo, size_t *hi) {
+    *lo = sdb_zset_below(z, min, minex);
+    *hi = sdb_zset_below(z, max, !maxex);
+    if (*hi < *lo) *hi = *lo;
+}
+
+int superdb_zrangebyscore(superdb_t *db, const char *key, double min, int minex,
+                          double max, int maxex, int reverse, int64_t offset,
+                          int64_t limit, superdb_items_t *out, double **scores) {
+    sdb_entry_t *e;
+    size_t klen, lo, hi, n;
+    int rc;
+    if (scores) *scores = NULL;
+    if (!out) return SUPERDB_ERR;
+    out->items = NULL; out->lens = NULL; out->count = 0;
+    if (!db || !key_ok(key) || min != min || max != max) return SUPERDB_ERR;
+    klen = strlen(key);
+    sdb_lock(db);
+    rc = zset_locked(db, key, klen, &e);
+    if (rc == 0 && e && offset >= 0) {
+        const sdb_zset_t *z = (const sdb_zset_t*)e->coll;
+        zwindow(z, min, minex, max, maxex, &lo, &hi);
+        if ((uint64_t)offset < (uint64_t)(hi - lo)) {
+            n = hi - lo - (size_t)offset;
+            if (limit >= 0 && (uint64_t)limit < (uint64_t)n) n = (size_t)limit;
+            if (n)
+                rc = zcollect(z, reverse ? hi - 1 - (size_t)offset : lo + (size_t)offset,
+                              n, reverse, out, scores);
+        }
+    }
+    sdb_unlock(db);
+    return rc;
+}
+
+int64_t superdb_zcount(superdb_t *db, const char *key, double min, int minex,
+                       double max, int maxex) {
+    sdb_entry_t *e;
+    size_t klen, lo, hi;
+    int64_t n;
+    if (!db || !key_ok(key) || min != min || max != max) return SUPERDB_ERR;
+    klen = strlen(key);
+    sdb_lock(db);
+    n = zset_locked(db, key, klen, &e);
+    if (n == 0 && e) {
+        zwindow((const sdb_zset_t*)e->coll, min, minex, max, maxex, &lo, &hi);
+        n = (int64_t)(hi - lo);
+    }
+    sdb_unlock(db);
+    return n;
+}
+
+int superdb_zpop(superdb_t *db, const char *key, int highest,
+                 void **member, size_t *mlen, double *score) {
+    sdb_entry_t *e;
+    size_t klen;
+    int rc;
+    if (member) *member = NULL;
+    if (mlen) *mlen = 0;
+    if (!db || !key_ok(key) || !member) return SUPERDB_ERR;
+    klen = strlen(key);
+    sdb_lock(db);
+    rc = zset_locked(db, key, klen, &e);
+    if (rc == 0 && e) {
+        const sdb_zset_t *z = (const sdb_zset_t*)e->coll;
+        const sdb_znode_t *x = sdb_zset_at(z, highest ? z->h->count - 1 : 0);
+        size_t n = x->m->fl;
+        double s = x->score;
+        void *copy = dup_bytes(x->m->f, n);
+        if (copy && write_locked(db, SDB_OP_ZREM, e->expire_at, key, klen, copy, n) == 0) {
+            *member = copy;
+            if (mlen) *mlen = n;
+            if (score) *score = s;
+            rc = 1;
+        } else {
+            free(copy);
+            rc = SUPERDB_ERR;
+        }
+        sdb_maybe_compact_locked(db);
+    }
+    sdb_unlock(db);
+    return rc;
 }
 
 /* ---------------- counts & maintenance ---------------- */

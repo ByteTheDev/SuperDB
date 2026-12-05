@@ -71,6 +71,15 @@ int sdb_pack_hset(sdb_buf_t *b, const void *f, size_t fl, const void *v, size_t 
     return 0;
 }
 
+int sdb_pack_zadd(sdb_buf_t *b, double score, const void *m, size_t ml) {
+    unsigned char sb[8];
+    uint64_t bits;
+    memcpy(&bits, &score, sizeof bits);
+    sdb_put64le(sb, bits);
+    if (sdb_buf_put(b, sb, 8) || sdb_buf_put(b, m, ml)) return -1;
+    return 0;
+}
+
 /* ---------------- durable appends ---------------- */
 
 static void durability_locked(superdb_t *db) {
@@ -221,8 +230,37 @@ int sdb_apply_locked(superdb_t *db, unsigned op, int64_t expire_at,
         e = ensure_entry(db, SDB_T_HASH, key, klen, h, expire_at);
         if (!e) return -1;
         e->expire_at = expire_at;
+        {
+            const sdb_fent_t *old = sdb_ht_find((sdb_htab_t*)e->coll, f, fl);
+            if (old) db->dead_bytes += SDB_REC_HDR_LEN + klen + 4 + fl + old->vl;
+        }
         return sdb_ht_put((sdb_htab_t*)e->coll, f, fl, v, vl) < 0 ? -1 : 0;
     }
+    case SDB_OP_ZADD: {
+        uint64_t bits;
+        double score;
+        const char *m;
+        if (vlen < 8) return -1;
+        bits = sdb_get64le((const unsigned char*)val);
+        memcpy(&score, &bits, sizeof score);
+        if (score != score) return -1;          /* NaN would break the ordering */
+        m = (const char*)val + 8;
+        if (e && e->type != SDB_T_ZSET) return -1;
+        e = ensure_entry(db, SDB_T_ZSET, key, klen, h, expire_at);
+        if (!e) return -1;
+        e->expire_at = expire_at;
+        if (sdb_ht_find(((sdb_zset_t*)e->coll)->h, m, vlen - 8))
+            db->dead_bytes += SDB_REC_HDR_LEN + klen + vlen;
+        return sdb_zset_put((sdb_zset_t*)e->coll, m, vlen - 8, score) < 0 ? -1 : 0;
+    }
+    case SDB_OP_ZREM:
+        if (!e) return 0;
+        if (e->type != SDB_T_ZSET) return -1;
+        if (sdb_zset_del((sdb_zset_t*)e->coll, val, vlen))
+            db->dead_bytes += 2 * (SDB_REC_HDR_LEN + klen + vlen);
+        if (((sdb_zset_t*)e->coll)->h->count == 0) remove_key_locked(db, key, klen, h);
+        else e->expire_at = expire_at;
+        return 0;
     case SDB_OP_HDEL:
         if (!e) return 0;
         if (e->type != SDB_T_HASH) return -1;
@@ -265,7 +303,8 @@ static void rec_free(sdb_rec_t *r) {
 static int op_is_txn(unsigned op) { return op == SDB_OP_TXN_BEGIN || op == SDB_OP_TXN_COMMIT; }
 static int op_has_val(unsigned op) {
     return op == SDB_OP_SET || op == SDB_OP_LPUSH || op == SDB_OP_RPUSH ||
-           op == SDB_OP_HSET || op == SDB_OP_HDEL || op == SDB_OP_SADD || op == SDB_OP_SREM;
+           op == SDB_OP_HSET || op == SDB_OP_HDEL || op == SDB_OP_SADD || op == SDB_OP_SREM ||
+           op == SDB_OP_ZADD || op == SDB_OP_ZREM;
 }
 
 /* Reads one record at the current position. 1 = valid record, 0 = EOF,
@@ -282,7 +321,7 @@ static int read_rec(FILE *f, sdb_rec_t *r, size_t *reclen, int legacy) {
     vlen = sdb_get32le(hdr + 17);
     r->klen = klen; r->vlen = vlen;
     if (legacy && r->op > SDB_OP_DEL) return 0;
-    if (r->op < SDB_OP_SET || r->op > SDB_OP_SREM) return 0;
+    if (r->op < SDB_OP_SET || r->op > SDB_OP_ZREM) return 0;
     if (klen > SDB_MAX_KEY || vlen > SDB_MAX_VAL) return 0;
     if (op_is_txn(r->op)) {
         if (klen || vlen) return 0;
@@ -390,6 +429,22 @@ int sdb_emit_entry(sdb_buf_t *b, const char *key, size_t klen, const sdb_entry_t
                     if (rc == 0)
                         rc = sdb_encode_rec(b, SDB_OP_HSET, e->expire_at, key, klen, tmp.p, tmp.n);
                 }
+            }
+        }
+        sdb_buf_free(&tmp);
+        return rc;
+    }
+    if (e->type == SDB_T_ZSET) {
+        const sdb_htab_t *t = ((const sdb_zset_t*)e->coll)->h;
+        sdb_buf_t tmp = {NULL, 0, 0};
+        int rc = 0;
+        for (i = 0; i < t->nb && rc == 0; i++) {
+            const sdb_fent_t *x;
+            for (x = t->b[i]; x && rc == 0; x = x->next) {
+                tmp.n = 0;
+                rc = sdb_pack_zadd(&tmp, sdb_zent_score(x), x->f, x->fl);
+                if (rc == 0)
+                    rc = sdb_encode_rec(b, SDB_OP_ZADD, e->expire_at, key, klen, tmp.p, tmp.n);
             }
         }
         sdb_buf_free(&tmp);

@@ -6,7 +6,7 @@ with an in-memory hash index. Optional TCP server + CLI included.
 
 ```
 bin/superdb.exe          project CLI: init/install, offline get/set/dump, serve/start/stop, .sdb assoc
-bin/superdb-server.exe   TCP server (select loop, 256 clients)
+bin/superdb-server.exe   TCP server (thread per client, 256 clients)
 bin/superdb-cli.exe      one-shot client + REPL
 include/superdb.h        embeddable library (core modules in src/core/*)
 lib/libsuperdb.a         static lib (util/crc/store/log/api)
@@ -85,24 +85,41 @@ CMake alternative: `cmake -B build && cmake --build build` (see
 
 ## Commands
 
-| Command | Meaning |
+| Group | Commands |
 |---|---|
-| `PING [msg]` | liveness check |
-| `SET key value [EX seconds]` | store (binary-safe over RESP) |
-| `GET key` | fetch (`(nil)` if missing) |
-| `DEL key [key...]` | delete, returns count |
-| `EXISTS key [key...]` | count existing |
-| `KEYS [prefix*]` | list keys, `*` = all |
-| `EXPIRE key seconds` / `TTL key` / `PTTL key` | expiry |
-| `INCR key [by]` / `INCRBY key delta` | integer counter |
-| `DBSIZE` | number of keys |
-| `INFO` | version + stats |
-| `COMPACT` (`SAVE`) | rewrite log with live keys only |
-| `FLUSHALL` | delete everything |
-| `QUIT` / `SHUTDOWN` | close conn / stop server |
+| Strings | `SET` (`EX`/`PX`/`KEEPTTL`, `NX`/`XX`, `GET`) `SETEX` `PSETEX` `SETNX` `GET` `GETSET` `GETDEL` `MGET` `MSET` `MSETNX` `APPEND` `STRLEN` `INCR` `INCRBY` `DECR` `DECRBY` |
+| Keys | `DEL` `UNLINK` `EXISTS` `KEYS` `SCAN` `TYPE` `RENAME` `EXPIRE` `PEXPIRE` `EXPIREAT` `PERSIST` `TTL` `PTTL` |
+| Lists | `LPUSH` `RPUSH` `LPOP` `RPOP` `LLEN` `LRANGE` `LINDEX` |
+| Hashes | `HSET` `HGET` `HMGET` `HDEL` `HLEN` `HEXISTS` `HKEYS` `HVALS` `HGETALL` `HINCRBY` |
+| Sets | `SADD` `SREM` `SISMEMBER` `SCARD` `SMEMBERS` `SINTER` `SUNION` `SDIFF` |
+| Sorted sets | `ZADD` `ZINCRBY` `ZREM` `ZSCORE` `ZRANK` `ZREVRANK` `ZCARD` `ZCOUNT` `ZRANGE` `ZREVRANGE` `ZRANGEBYSCORE` `ZREVRANGEBYSCORE` `ZPOPMIN` `ZPOPMAX` |
+| Transactions | `MULTI` `EXEC` `DISCARD` |
+| Server | `PING` `ECHO` `AUTH` `INFO` `SLOWLOG` `DBSIZE` `FLUSHALL` `COMPACT` `BGREWRITEAOF` `BACKUP` `QUIT` `SHUTDOWN` |
+
+Exact syntax: [`docs/PROTOCOL.md`](docs/PROTOCOL.md). A leaderboard:
+
+```
+ZADD scores 120 ann 95 bob
+ZINCRBY scores 40 bob
+ZREVRANGE scores 0 9 WITHSCORES
+```
 
 Values are **binary-safe** (can contain `\0`, newlines). Keys are C
 strings up to 64 KB (no embedded NUL).
+
+## What's new in 2.1
+
+- Sorted sets, with `O(log n)` insert and rank.
+- Conditional `SET`, multi-key and string commands, hash and set helpers.
+- Fixed: `superdb dump` / `restore` silently turned lists, hashes and sets into
+  empty strings.
+- Fixed: concurrent `EXEC`s could interleave; a read-only `EXEC` on a replica
+  wrote to its mirrored log.
+- Fixed: overflow in `INCR` and in very large expire times.
+
+**Upgrading:** 2.1 reads 2.0 files. Once a file holds a sorted set, do not open
+it with 2.0: it treats the new records as corruption and **truncates the log
+there**. Upgrade replicas before the primary.
 
 ## Wire protocol
 
@@ -125,7 +142,7 @@ binary safety.
                    ▼
          ┌───────────────────┐
          │ data.sdb (append  │  record: crc32 | op | expire_at | klen | vlen | key | val
-         │  -only log)       │  header: "SDB1"
+         │  -only log)       │  header: "SDB2"
          └───────────────────┘
 ```
 
@@ -138,8 +155,8 @@ binary safety.
   via `COMPACT`.
 - **Expiry:** absolute ms timestamp per key, persisted in the log.
   Lazy on read + swept on compact/load.
-- **Threading:** library is mutex-guarded; server is single-threaded
-  `select()` (no threads, works on Winsock + POSIX).
+- **Threading:** library is mutex-guarded; the server runs one thread per
+  client and executes commands one at a time (Winsock + POSIX).
 
 ## Durability knobs
 
@@ -188,14 +205,14 @@ v1 files load as-is.
 ## Layout
 
 ```
-include/superdb.h       public API (CRUD, expiry, counters, group commit)
+include/superdb.h       public API (all value types, expiry, transactions)
 src/
   core/                 embeddable engine: superdb.c (API), superdb_int (structs),
                         superdb_util/superdb_crc, superdb_store (index), superdb_log (log)
   proto/                wire protocol: superdb_resp (framing) + superdb_cmd (dispatch)
-  net/                  sockets: server.c (select loop), superdb_client (transport)
+  net/                  sockets: server.c (accept loop), superdb_client (transport)
   cli/                  entry points: cli.c (REPL), superdb_tool.c (superdb CLI)
-tests/                  test_basic, test_batch, test_resp (protocol unit tests),
+tests/                  test_basic, test_batch, test_zset, test_resp (protocol unit tests),
                         test_tool.sh (project-CLI roundtrip)
 bench/                  bench_sdb, bench_sqlite, probe_fsync
 examples/               example (embed), batch (group commit), demo.sdbc (script)
@@ -209,10 +226,10 @@ See `docs/ARCHITECTURE.md` for the module map and ownership rules,
 ## Limits (by design)
 
 - Keys: ≤ 64 KB, no NUL bytes. Values: ≤ 64 MB, arbitrary bytes.
-- Single file per DB. No replication, no transactions, no secondary
-  indexes — that's what keeps it under 100 KB.
-- `select()` server: up to 256 concurrent clients, localhost-oriented.
-  Bind `--host 0.0.0.0` only behind a firewall you trust (no auth).
+- Single file per DB. No secondary indexes. Transactions have no rollback;
+  replication is one-way, primary to read-only replica.
+- Up to 256 concurrent clients by default (`--max-clients`), localhost-oriented.
+  Bind `--host 0.0.0.0` only with `--requirepass` and a firewall you trust.
 
 ## License
 

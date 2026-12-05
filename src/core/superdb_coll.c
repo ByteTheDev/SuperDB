@@ -184,3 +184,162 @@ int sdb_ht_del(sdb_htab_t *t, const void *f, size_t fl) {
     }
     return 0;
 }
+
+/* ---------------- sorted set ---------------- */
+
+double sdb_zent_score(const sdb_fent_t *e) {
+    double d;
+    memcpy(&d, e->v, sizeof d);
+    return d;
+}
+
+static int zcmp(double s, const sdb_fent_t *m, const sdb_znode_t *n) {
+    size_t a, b;
+    int c;
+    if (s != n->score) return s < n->score ? -1 : 1;
+    a = m->fl; b = n->m->fl;
+    c = memcmp(m->f, n->m->f, a < b ? a : b);
+    if (c) return c;
+    return a == b ? 0 : a < b ? -1 : 1;
+}
+
+static size_t zsz(const sdb_znode_t *n) { return n ? n->sz : 0; }
+static void zfix(sdb_znode_t *n) { n->sz = 1 + zsz(n->l) + zsz(n->r); }
+
+static sdb_znode_t *zrot_right(sdb_znode_t *n) {
+    sdb_znode_t *l = n->l;
+    n->l = l->r; l->r = n;
+    zfix(n); zfix(l);
+    return l;
+}
+
+static sdb_znode_t *zrot_left(sdb_znode_t *n) {
+    sdb_znode_t *r = n->r;
+    n->r = r->l; r->l = n;
+    zfix(n); zfix(r);
+    return r;
+}
+
+static sdb_znode_t *zinsert(sdb_znode_t *root, sdb_znode_t *x) {
+    if (!root) return x;
+    if (zcmp(x->score, x->m, root) < 0) {
+        root->l = zinsert(root->l, x);
+        if (root->l->pr > root->pr) return zrot_right(root);
+    } else {
+        root->r = zinsert(root->r, x);
+        if (root->r->pr > root->pr) return zrot_left(root);
+    }
+    zfix(root);
+    return root;
+}
+
+static sdb_znode_t *zmerge(sdb_znode_t *a, sdb_znode_t *b) {
+    if (!a) return b;
+    if (!b) return a;
+    if (a->pr > b->pr) { a->r = zmerge(a->r, b); zfix(a); return a; }
+    b->l = zmerge(a, b->l); zfix(b);
+    return b;
+}
+
+/* Detaches the node matching (s, m) into *out. */
+static sdb_znode_t *zunlink(sdb_znode_t *root, double s, const sdb_fent_t *m,
+                            sdb_znode_t **out) {
+    int c;
+    if (!root) return NULL;
+    c = zcmp(s, m, root);
+    if (c == 0) { *out = root; return zmerge(root->l, root->r); }
+    if (c < 0) root->l = zunlink(root->l, s, m, out);
+    else root->r = zunlink(root->r, s, m, out);
+    zfix(root);
+    return root;
+}
+
+static void znodes_free(sdb_znode_t *n) {
+    if (!n) return;
+    znodes_free(n->l);
+    znodes_free(n->r);
+    free(n);
+}
+
+sdb_zset_t *sdb_zset_new(void) {
+    sdb_zset_t *z = (sdb_zset_t*)calloc(1, sizeof *z);
+    if (!z) return NULL;
+    z->h = sdb_ht_new();
+    if (!z->h) { free(z); return NULL; }
+    z->rng = (uint64_t)sdb_now_us() ^ (uint64_t)(uintptr_t)z;
+    return z;
+}
+
+void sdb_zset_free(sdb_zset_t *z) {
+    if (!z) return;
+    znodes_free(z->root);
+    sdb_ht_free(z->h);
+    free(z);
+}
+
+static void zlink(sdb_zset_t *z, sdb_znode_t *x, double score, const sdb_fent_t *m) {
+    x->score = score; x->m = m; x->sz = 1; x->l = x->r = NULL;
+    x->pr = sdb_rand64(&z->rng);
+    z->root = zinsert(z->root, x);
+}
+
+int sdb_zset_put(sdb_zset_t *z, const void *m, size_t ml, double score) {
+    sdb_fent_t *e = sdb_ht_find(z->h, m, ml);
+    sdb_znode_t *x = NULL;
+    if (e) {
+        double old = sdb_zent_score(e);
+        if (old == score) return 0;
+        z->root = zunlink(z->root, old, e, &x);
+        memcpy(e->v, &score, sizeof score);
+        zlink(z, x, score, e);
+        return 0;
+    }
+    x = (sdb_znode_t*)malloc(sizeof *x);
+    if (!x) return -1;
+    if (sdb_ht_put(z->h, m, ml, &score, sizeof score) < 0) { free(x); return -1; }
+    zlink(z, x, score, sdb_ht_find(z->h, m, ml));
+    return 1;
+}
+
+int sdb_zset_del(sdb_zset_t *z, const void *m, size_t ml) {
+    sdb_fent_t *e = sdb_ht_find(z->h, m, ml);
+    sdb_znode_t *x = NULL;
+    if (!e) return 0;
+    z->root = zunlink(z->root, sdb_zent_score(e), e, &x);
+    free(x);
+    return sdb_ht_del(z->h, m, ml);
+}
+
+size_t sdb_zset_rank(const sdb_zset_t *z, const sdb_fent_t *e) {
+    const sdb_znode_t *n = z->root;
+    double s = sdb_zent_score(e);
+    size_t r = 0;
+    while (n) {
+        int c = zcmp(s, e, n);
+        if (c == 0) return r + zsz(n->l);
+        if (c < 0) n = n->l;
+        else { r += zsz(n->l) + 1; n = n->r; }
+    }
+    return r;
+}
+
+const sdb_znode_t *sdb_zset_at(const sdb_zset_t *z, size_t i) {
+    const sdb_znode_t *n = z->root;
+    while (n) {
+        size_t ls = zsz(n->l);
+        if (i == ls) break;
+        if (i < ls) n = n->l;
+        else { i -= ls + 1; n = n->r; }
+    }
+    return n;
+}
+
+size_t sdb_zset_below(const sdb_zset_t *z, double s, int inclusive) {
+    const sdb_znode_t *n = z->root;
+    size_t r = 0;
+    while (n) {
+        if (n->score < s || (inclusive && n->score == s)) { r += zsz(n->l) + 1; n = n->r; }
+        else n = n->l;
+    }
+    return r;
+}

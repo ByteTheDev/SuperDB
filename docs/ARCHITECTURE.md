@@ -9,7 +9,7 @@ src/
     superdb_util.h/.c       time, little-endian codecs, fsync, atomic replace
     superdb_crc.h/.c        CRC32 table + streaming (record integrity)
     superdb_store.h/.c      in-memory hash index (chained, cached hash+len)
-    superdb_coll.h/.c       list/hash/set value containers
+    superdb_coll.h/.c       list/hash/set/sorted-set value containers
     superdb_glob.h/.c       glob matching for SCAN
     superdb_thread.h/.c     mutex + thread primitives
     superdb_log.h/.c        append-only log: encode, replay, compaction
@@ -25,6 +25,7 @@ src/
     cli.c               arg parsing + REPL
     superdb_tool.c      `superdb` project manager + offline toolkit
 tests/                  test_basic (CRUD/persist), test_batch (group commit),
+                        test_zset (sorted sets vs. a brute-force model),
                         test_resp (protocol unit tests, no db needed),
                         test_tool.sh (CLI roundtrip)
 bench/                  bench_sdb, bench_sqlite, probe_fsync

@@ -59,7 +59,8 @@ LIB_STATIC := lib/libsuperdb.a
 
 TESTS := tests/test_basic$(EXE) tests/test_batch$(EXE) tests/test_resp$(EXE) \
          tests/test_types$(EXE) tests/test_txn$(EXE) tests/test_cmd$(EXE) \
-         tests/test_compact$(EXE) tests/test_repl$(EXE) tests/test_fuzz$(EXE)
+         tests/test_compact$(EXE) tests/test_repl$(EXE) tests/test_fuzz$(EXE) \
+         tests/test_zset$(EXE)
 BENCH_SDB := bench/bench_sdb$(EXE)
 EXAMPLES := examples/example$(EXE) examples/batch$(EXE)
 
@@ -101,6 +102,9 @@ CMD_TEST_OBJS := $(CORE_OBJS) $(PROTO_OBJS) $(CMD_OBJS) $(NET_OBJS)
 tests/test_types$(EXE): tests/test_types.c $(CORE_OBJS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@ $(LDFLAGS) $(LDLIBS)
 
+tests/test_zset$(EXE): tests/test_zset.c $(CORE_OBJS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@ $(LDFLAGS) $(LDLIBS)
+
 tests/test_txn$(EXE): tests/test_txn.c $(CORE_OBJS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@ $(LDFLAGS) $(LDLIBS)
 
@@ -121,6 +125,7 @@ test check: $(BIN_SERVER) $(BIN_CLI) $(BIN_TOOL) $(TESTS)
 	./tests/test_batch$(EXE)
 	./tests/test_resp$(EXE)
 	./tests/test_types$(EXE)
+	./tests/test_zset$(EXE)
 	./tests/test_txn$(EXE)
 	./tests/test_compact$(EXE)
 	./tests/test_repl$(EXE)

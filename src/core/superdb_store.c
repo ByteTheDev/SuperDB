@@ -66,6 +66,8 @@ sdb_entry_t *sdb_entry_new(unsigned char type, const char *key, size_t klen,
         e->coll = sdb_list_new();
     } else if (type == SDB_T_HASH || type == SDB_T_SET) {
         e->coll = sdb_ht_new();
+    } else if (type == SDB_T_ZSET) {
+        e->coll = sdb_zset_new();
     }
     if (type != SDB_T_STRING && !e->coll) { free(e->key); free(e); return NULL; }
     return e;
@@ -86,6 +88,7 @@ void sdb_entry_reset_value(sdb_entry_t *e) {
     e->vlen = 0;
     if (e->type == SDB_T_LIST) sdb_list_free((sdb_list_t*)e->coll);
     else if (e->type == SDB_T_HASH || e->type == SDB_T_SET) sdb_ht_free((sdb_htab_t*)e->coll);
+    else if (e->type == SDB_T_ZSET) sdb_zset_free((sdb_zset_t*)e->coll);
     e->coll = NULL;
 }
 
@@ -100,6 +103,7 @@ size_t sdb_entry_bytes(const sdb_entry_t *e) {
     size_t n = e->klen + 32;
     if (e->type == SDB_T_STRING) n += e->vlen;
     else if (e->type == SDB_T_LIST && e->coll) n += ((const sdb_list_t*)e->coll)->bytes;
+    else if (e->type == SDB_T_ZSET && e->coll) n += ((const sdb_zset_t*)e->coll)->h->bytes;
     else if (e->coll) n += ((const sdb_htab_t*)e->coll)->bytes;
     return n;
 }

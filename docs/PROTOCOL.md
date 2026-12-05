@@ -35,24 +35,40 @@ Keys: ≤ 64 KB, no embedded NUL. Values: arbitrary bytes (RESP only).
 Connection: PING [msg] · ECHO msg · AUTH password · QUIT/EXIT (close) ·
 SHUTDOWN (stop server) · COMMAND/HELP (command list)
 
-Strings: SET key value [EX seconds|PX ms] · SETNX key value · GET key ·
-GETSET key value · MSETNX key value [key value...] ·
-INCR key [by] · INCRBY key delta
+Strings: SET key value [EX seconds|PX ms|KEEPTTL] [NX|XX] [GET] ·
+SETEX key seconds value · PSETEX key ms value · SETNX key value · GET key ·
+GETSET key value · GETDEL key · MGET key [key...] (nil for missing/non-string) ·
+MSET/MSETNX key value [key value...] · APPEND key value (-> length) ·
+STRLEN key · INCR/DECR key [by] · INCRBY/DECRBY key delta
 
-Keys: DEL key [key...] (-> count) · EXISTS key [key...] (-> count) ·
+Keys: DEL/UNLINK key [key...] (-> count) · EXISTS key [key...] (-> count) ·
 KEYS [prefix*] (-> array) · SCAN cursor [MATCH pattern] [COUNT n] ·
-TYPE key · RENAME src dst · EXPIRE key seconds · EXPIREAT key unix-seconds ·
+TYPE key · RENAME src dst · EXPIRE key seconds · PEXPIRE key ms ·
+EXPIREAT key unix-seconds ·
 PERSIST key · TTL key (seconds, -1 = no TTL, -2 = missing) ·
 PTTL key (milliseconds) · DBSIZE · FLUSHALL
 
 Lists: LPUSH/RPUSH key value [value...] (-> length) · LPOP/RPOP key ·
-LLEN key · LRANGE key start stop
+LLEN key · LRANGE key start stop · LINDEX key index
 
 Hashes: HSET key field value [field value...] · HGET key field ·
-HDEL key field [field...] · HLEN key · HGETALL key (interleaved field/value)
+HMGET key field [field...] · HEXISTS key field · HKEYS key · HVALS key ·
+HINCRBY key field delta · HDEL key field [field...] · HLEN key ·
+HGETALL key (interleaved field/value)
 
 Sets: SADD/SREM key member [member...] (-> count) · SISMEMBER key member ·
-SCARD key · SMEMBERS key
+SCARD key · SMEMBERS key · SINTER/SUNION/SDIFF key [key...]
+
+Sorted sets: ZADD key [NX|XX] [CH] score member [score member...] ·
+ZINCRBY key delta member · ZREM key member [member...] · ZSCORE key member ·
+ZRANK/ZREVRANK key member · ZCARD key · ZCOUNT key min max ·
+ZRANGE/ZREVRANGE key start stop [WITHSCORES] ·
+ZRANGEBYSCORE key min max [WITHSCORES] [LIMIT offset count] ·
+ZREVRANGEBYSCORE key max min [WITHSCORES] [LIMIT offset count] ·
+ZPOPMIN/ZPOPMAX key [count]
+
+Scores are doubles (`inf`/`-inf` allowed, NaN rejected) returned as bulk
+strings; prefix a bound with `(` to exclude it. Equal scores order by member bytes.
 
 Server: INFO · SLOWLOG [GET|LEN|RESET] · SYNCLOG offset [maxlen] ·
 MULTI/EXEC/DISCARD · COMPACT (aliases: SAVE, BGREWRITEAOF) ·
@@ -69,5 +85,8 @@ Typed commands return `-WRONGTYPE ...` when the key holds another type.
 - With `--replicaof HOST:PORT` the server is read-only (writes return `-READONLY`)
   and pulls the primary's log; SYNCLOG exposes it to replicas.
 - MULTI queues commands per connection; EXEC replies with an array of results.
+  Commands are serialized, so no other client's command runs during an EXEC.
+- Inline `SET key ...` treats the whole rest of the line as the value; use RESP
+  (the bundled CLI does) to pass SET options.
 - `KEYS`/`SCAN` return RESP arrays of bulk strings; an empty db returns `*0`.
 - Binary values round-trip exactly over RESP (length-prefixed).

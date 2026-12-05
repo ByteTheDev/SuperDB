@@ -45,4 +45,32 @@ int         sdb_ht_put(sdb_htab_t *t, const void *f, size_t fl, const void *v, s
 /* 1 = removed, 0 = absent. */
 int         sdb_ht_del(sdb_htab_t *t, const void *f, size_t fl);
 
+/* Sorted set: a member -> score table plus a treap ordered by (score, member)
+ * with subtree sizes, so insert, delete, rank and select are O(log n). */
+typedef struct sdb_znode {
+    double score;
+    const sdb_fent_t *m;     /* borrowed from the table; f/fl is the member */
+    uint64_t pr;
+    size_t sz;
+    struct sdb_znode *l, *r;
+} sdb_znode_t;
+
+typedef struct {
+    sdb_htab_t *h;           /* field = member, value = the double's bytes */
+    sdb_znode_t *root;
+    uint64_t rng;
+} sdb_zset_t;
+
+sdb_zset_t *sdb_zset_new(void);
+void        sdb_zset_free(sdb_zset_t *z);
+/* Insert or rescore. Returns 1 = new member, 0 = existing, -1 = oom. */
+int         sdb_zset_put(sdb_zset_t *z, const void *m, size_t ml, double score);
+int         sdb_zset_del(sdb_zset_t *z, const void *m, size_t ml);  /* 1 = removed */
+double      sdb_zent_score(const sdb_fent_t *e);
+size_t      sdb_zset_rank(const sdb_zset_t *z, const sdb_fent_t *e); /* 0 = lowest */
+/* i must be < member count. */
+const sdb_znode_t *sdb_zset_at(const sdb_zset_t *z, size_t i);
+/* Number of members with score < s (or <= s when inclusive). */
+size_t      sdb_zset_below(const sdb_zset_t *z, double s, int inclusive);
+
 #endif
