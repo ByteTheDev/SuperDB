@@ -65,6 +65,10 @@ superdb --db ./a.sdb dump --out backup.json
 superdb --db ./b.sdb restore --in backup.json [--flush]
 ```
 
+Lists, hashes, sets and sorted sets are written as
+`{"k":…,"type":"zset","items":[…base64…]}` (hashes: field/value pairs, sorted
+sets: member/score pairs).
+
 Dump format is plain JSON (`{"superdb":1,"keys":[{"k":…,"ttl_ms":…,"b64":…}]}`),
 values base64-encoded, TTLs preserved. `inspect [FILE.sdb]` prints
 magic/size/key-count plus a key sample without changing anything.

@@ -16,6 +16,7 @@
 #define SDB_T_LIST   2
 #define SDB_T_HASH   3
 #define SDB_T_SET    4
+#define SDB_T_ZSET   5
 
 typedef struct sdb_entry {
     char *key;
@@ -26,7 +27,7 @@ typedef struct sdb_entry {
     unsigned char type; /* SDB_T_* */
     char *val;          /* SDB_T_STRING: malloc'd, may be NULL if vlen==0 */
     size_t vlen;
-    void *coll;         /* SDB_T_LIST: sdb_list_t*, SDB_T_HASH/SET: sdb_htab_t* */
+    void *coll;         /* LIST: sdb_list_t*, HASH/SET: sdb_htab_t*, ZSET: sdb_zset_t* */
 } sdb_entry_t;
 
 struct superdb {

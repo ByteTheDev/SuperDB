@@ -822,6 +822,146 @@ static int cmd_flushall(int argc, char **argv) {
 
 /* ---------------- dump / restore ---------------- */
 
+static const char *type_name(int t) {
+    switch (t) {
+        case SUPERDB_T_STRING: return "string";
+        case SUPERDB_T_LIST:   return "list";
+        case SUPERDB_T_HASH:   return "hash";
+        case SUPERDB_T_SET:    return "set";
+        case SUPERDB_T_ZSET:   return "zset";
+        default:               return "none";
+    }
+}
+
+/* Reads a collection as a flat item list: list elements, set members, hash
+ * field/value pairs or zset member/score pairs (score as decimal text). */
+static int read_items(superdb_t *db, const char *key, int type, superdb_items_t *it) {
+    superdb_items_t m;
+    double *sc = NULL;
+    size_t i;
+    it->items = NULL; it->lens = NULL; it->count = 0;
+    if (type == SUPERDB_T_LIST) return superdb_lrange(db, key, 0, -1, it);
+    if (type == SUPERDB_T_HASH) return superdb_hgetall(db, key, it);
+    if (type == SUPERDB_T_SET) return superdb_smembers(db, key, it);
+    if (superdb_zrange(db, key, 0, -1, 0, &m, &sc) != 0) return -1;
+    it->items = (void **)calloc(m.count ? m.count * 2 : 1, sizeof(void *));
+    it->lens = (size_t *)calloc(m.count ? m.count * 2 : 1, sizeof(size_t));
+    if (!it->items || !it->lens) {
+        superdb_free(sc); superdb_free_items(&m); superdb_free_items(it);
+        return -1;
+    }
+    for (i = 0; i < m.count; i++) {
+        char num[40];
+        int n = snprintf(num, sizeof num, "%.17g", sc[i]);
+        char *s = (char *)malloc((size_t)n + 1);
+        if (!s) { superdb_free(sc); superdb_free_items(&m); superdb_free_items(it); return -1; }
+        memcpy(s, num, (size_t)n + 1);
+        it->items[it->count] = m.items[i];          /* ownership moves */
+        it->lens[it->count++] = m.lens[i];
+        m.items[i] = NULL;
+        it->items[it->count] = s;
+        it->lens[it->count++] = (size_t)n;
+    }
+    superdb_free(sc);
+    superdb_free_items(&m);
+    return 0;
+}
+
+/* Writes ,"b64":"..." for a string or ,"type":..,"items":[..] for the rest. */
+static int dump_value(FILE *f, superdb_t *db, const char *key, int type) {
+    superdb_items_t it;
+    size_t i;
+    int rc = 0;
+    if (type == SUPERDB_T_STRING) {
+        size_t vlen = 0;
+        void *v = superdb_get(db, key, &vlen);
+        char *b64 = v ? b64_encode((const unsigned char *)v, vlen) : NULL;
+        if (b64) fprintf(f, ",\"b64\":\"%s\"", b64);
+        else rc = -1;
+        free(b64);
+        superdb_free(v);
+        return rc;
+    }
+    if (read_items(db, key, type, &it) != 0) return -1;
+    fprintf(f, ",\"type\":\"%s\",\"items\":[", type_name(type));
+    for (i = 0; i < it.count && rc == 0; i++) {
+        char *b64 = it.items[i] ? b64_encode((const unsigned char *)it.items[i], it.lens[i]) : NULL;
+        if (b64) fprintf(f, "%s\"%s\"", i ? "," : "", b64);
+        else rc = -1;
+        free(b64);
+    }
+    fprintf(f, "]");
+    superdb_free_items(&it);
+    return rc;
+}
+
+typedef struct { char **v; size_t n, cap; } strv_t;
+
+static void strv_free(strv_t *s) {
+    size_t i;
+    for (i = 0; i < s->n; i++) free(s->v[i]);
+    free(s->v);
+    s->v = NULL; s->n = s->cap = 0;
+}
+
+/* Parses ["..",".."] at *pp (pointing at '['). 0 = ok. */
+static int parse_string_array(const char **pp, strv_t *out) {
+    const char *p = *pp + 1;
+    for (;;) {
+        char *s;
+        while (isspace((unsigned char)*p) || *p == ',') p++;
+        if (*p == ']') { *pp = p + 1; return 0; }
+        if (*p != '"') return -1;
+        s = json_parse_string(&p);
+        if (!s) return -1;
+        if (out->n == out->cap) {
+            size_t nc = out->cap ? out->cap * 2 : 16;
+            char **nv = (char **)realloc(out->v, nc * sizeof *nv);
+            if (!nv) { free(s); return -1; }
+            out->v = nv; out->cap = nc;
+        }
+        out->v[out->n++] = s;
+    }
+}
+
+/* Replaces key with a collection decoded from base64 items. 0 = ok. */
+static int restore_items(superdb_t *db, const char *key, const char *type,
+                         const strv_t *items) {
+    int pairs = streq(type, "hash") || streq(type, "zset");
+    size_t i, step = pairs ? 2 : 1;
+    if (!pairs && !streq(type, "list") && !streq(type, "set")) return -1;
+    if (!items->n || items->n % step) return -1;
+    superdb_del(db, key);
+    for (i = 0; i < items->n; i += step) {
+        size_t an = 0, bn = 0;
+        unsigned char *a = b64_decode(items->v[i], &an);
+        unsigned char *b = pairs ? b64_decode(items->v[i + 1], &bn) : NULL;
+        const void *av = a ? (const void *)a : "";
+        const void *bv = b ? (const void *)b : "";
+        int64_t r = -1;
+        if ((a || an == 0) && (!pairs || b || bn == 0)) {
+            if (streq(type, "list")) r = superdb_rpush(db, key, av, an);
+            else if (streq(type, "set")) r = superdb_sadd(db, key, av, an);
+            else if (streq(type, "hash")) r = superdb_hset(db, key, av, an, bv, bn);
+            else {
+                char num[40];
+                if (bn > 0 && bn < sizeof num) {
+                    char *end = NULL;
+                    double score;
+                    memcpy(num, bv, bn);
+                    num[bn] = 0;
+                    score = strtod(num, &end);
+                    if (end == num + bn) r = superdb_zadd(db, key, score, av, an, 0);
+                }
+            }
+        }
+        free(a);
+        free(b);
+        if (r < 0) return -1;
+    }
+    return 0;
+}
+
 static int cmd_dump(int argc, char **argv) {
     const char *out = NULL;
     const char *dbpath;
@@ -830,6 +970,7 @@ static int cmd_dump(int argc, char **argv) {
     FILE *f = stdout;
     size_t i;
     int rc = 0, j;
+    size_t written = 0;
     for (j = 0; j < argc; j++) {
         if (streq(argv[j], "--out") && j + 1 < argc) out = argv[++j];
         else if (strncmp(argv[j], "--out=", 6) == 0) out = argv[j] + 6;
@@ -848,18 +989,18 @@ static int cmd_dump(int argc, char **argv) {
     ks = superdb_keys(db, NULL);
     fprintf(f, "{\"superdb\":1,\"keys\":[");
     for (i = 0; i < ks.count; i++) {
-        size_t vlen = 0;
-        void *v = superdb_get(db, ks.keys[i], &vlen);
+        int type = superdb_type(db, ks.keys[i]);
         int64_t ttl = superdb_ttl(db, ks.keys[i]);
-        char *ke = json_escape(ks.keys[i]);
-        char *b64 = b64_encode(v ? (const unsigned char *)v : (const unsigned char *)"", v ? vlen : 0);
-        if (!ke || !b64) { rc = 1; superdb_free(ke); free(b64); superdb_free(v); break; }
-        fprintf(f, "%s{\"k\":\"%s\"", i ? "," : "", ke);
+        char *ke;
+        if (type == SUPERDB_T_NONE) continue;       /* expired since listing */
+        ke = json_escape(ks.keys[i]);
+        if (!ke) { rc = 1; break; }
+        fprintf(f, "%s{\"k\":\"%s\"", written++ ? "," : "", ke);
         if (ttl > 0) fprintf(f, ",\"ttl_ms\":%lld", (long long)ttl);
-        fprintf(f, ",\"b64\":\"%s\"}", b64);
+        if (dump_value(f, db, ks.keys[i], type) != 0) rc = 1;
+        fprintf(f, "}");
         free(ke);
-        free(b64);
-        superdb_free(v);
+        if (rc) { warnmsg("dump failed"); break; }
     }
     fprintf(f, "]}\n");
     superdb_free_keys(&ks);
@@ -874,7 +1015,7 @@ static int cmd_dump(int argc, char **argv) {
 static int cmd_restore(int argc, char **argv) {
     const char *in = NULL;
     const char *dbpath;
-    int flush = 0, j, n = 0;
+    int flush = 0, j, n = 0, failed = 0;
     char *json = NULL;
     const char *p;
     superdb_t *db = NULL;
@@ -897,12 +1038,13 @@ static int cmd_restore(int argc, char **argv) {
         p++;
         for (;;) {
             const char *o;
-            char *k = NULL, *b64 = NULL;
+            char *k = NULL, *b64 = NULL, *type = NULL;
+            strv_t items = {NULL, 0, 0};
             int64_t ttl = -1;
             while (*p && *p != '{' && *p != ']') p++;
             if (*p != '{') break;
             o = p + 1;
-            /* parse one {...} object: look for "k", "ttl_ms", "b64" */
+            /* parse one {...} object: "k", "ttl_ms", "b64" or "type" + "items" */
             while (*o && *o != '}') {
                 while (*o && (isspace((unsigned char)*o) || *o == ',')) o++;
                 if (*o != '"') { o++; continue; }
@@ -922,6 +1064,16 @@ static int cmd_restore(int argc, char **argv) {
                         free(b64);
                         b64 = json_parse_string(&q2);
                         o = q2 ? q2 : o + 1;
+                    } else if (streq(name, "type") && *o == '"') {
+                        const char *q2 = o;
+                        free(type);
+                        type = json_parse_string(&q2);
+                        o = q2;
+                    } else if (streq(name, "items") && *o == '[') {
+                        const char *q2 = o;
+                        strv_free(&items);
+                        if (parse_string_array(&q2, &items) != 0) strv_free(&items);
+                        else o = q2;
                     } else if (streq(name, "ttl_ms")) {
                         ttl = strtoll(o, (char **)&o, 10);
                     } else {
@@ -949,9 +1101,17 @@ static int cmd_restore(int argc, char **argv) {
                     else
                         rc = superdb_set(db, k, v ? v : (const unsigned char *)"", vlen);
                     if (rc == 0) n++;
+                    else failed++;
                     free(v);
                 }
+            } else if (k && type) {
+                if (restore_items(db, k, type, &items) == 0) {
+                    if (ttl > 0) superdb_expire(db, k, ttl);
+                    n++;
+                } else failed++;
             }
+            free(type);
+            strv_free(&items);
             free(k);
             free(b64);
         }
@@ -964,6 +1124,10 @@ static int cmd_restore(int argc, char **argv) {
     }
     superdb_close(db);
     printf("restored %d key(s) into %s\n", n, dbpath);
+    if (failed) {
+        fprintf(stderr, "superdb: %d key(s) could not be restored\n", failed);
+        return 1;
+    }
     return 0;
 }
 
@@ -1001,11 +1165,22 @@ static int cmd_inspect(int argc, char **argv) {
     printf("log_bytes: %lu\n", (unsigned long)superdb_log_size(db));
     show = ks.count < 20 ? ks.count : 20;
     for (i = 0; i < show; i++) {
-        size_t vlen = 0;
-        void *v = superdb_get(db, ks.keys[i], &vlen);
+        int type = superdb_type(db, ks.keys[i]);
         int64_t ttl = superdb_ttl(db, ks.keys[i]);
-        printf("  %s (%lu bytes%s", ks.keys[i], (unsigned long)vlen,
-               ttl > 0 ? ", ttl" : "");
+        char what[64];
+        size_t vlen = 0;
+        void *v = NULL;
+        if (type == SUPERDB_T_STRING) {
+            v = superdb_get(db, ks.keys[i], &vlen);
+            snprintf(what, sizeof what, "%lu bytes", (unsigned long)vlen);
+        } else {
+            long long cnt = type == SUPERDB_T_LIST ? (long long)superdb_llen(db, ks.keys[i])
+                          : type == SUPERDB_T_HASH ? (long long)superdb_hlen(db, ks.keys[i])
+                          : type == SUPERDB_T_SET  ? (long long)superdb_scard(db, ks.keys[i])
+                          : (long long)superdb_zcard(db, ks.keys[i]);
+            snprintf(what, sizeof what, "%s, %lld items", type_name(type), cnt);
+        }
+        printf("  %s (%s%s", ks.keys[i], what, ttl > 0 ? ", ttl" : "");
         if (ttl > 0) printf(" %lldms", (long long)ttl);
         printf(")\n");
         superdb_free(v);

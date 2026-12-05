@@ -3,7 +3,7 @@
 
 /* SuperDB — super ultra lightweight local-first key-value database.
  * Single append-only log (format SDB2) + in-memory hash index.
- * Values are strings, lists, hashes or sets. Zero dependencies, C99.
+ * Values are strings, lists, hashes, sets or sorted sets. Zero dependencies, C99.
  */
 
 #include <stddef.h>
@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define SUPERDB_VERSION "2.0.0"
+#define SUPERDB_VERSION "2.1.0"
 
 /* Opaque database handle */
 typedef struct superdb superdb_t;
@@ -43,7 +43,8 @@ typedef enum {
     SUPERDB_T_STRING = 1,
     SUPERDB_T_LIST   = 2,
     SUPERDB_T_HASH   = 3,
-    SUPERDB_T_SET    = 4
+    SUPERDB_T_SET    = 4,
+    SUPERDB_T_ZSET   = 5
 } superdb_type_t;
 
 /* Typed operations return these on failure (in addition to their own codes). */
@@ -94,6 +95,26 @@ int superdb_getset(superdb_t *db, const char *key, const void *val, size_t vlen,
 int superdb_msetnx(superdb_t *db, size_t n, const char *const *keys,
                    const void *const *vals, const size_t *vlens);
 
+/* Flags for superdb_set_opts() and superdb_zadd(). */
+#define SUPERDB_NX      1   /* only if the key/member does not exist */
+#define SUPERDB_XX      2   /* only if it already exists */
+#define SUPERDB_KEEPTTL 4   /* strings: keep the current TTL */
+
+/* SET with conditions. ttl_ms > 0 sets a TTL. If old is non-NULL the previous
+ * string is returned in it (malloc'd, NULL if the key was missing) and the key
+ * must be missing or a string. Returns 1 written, 0 skipped by NX/XX,
+ * SUPERDB_WRONGTYPE or SUPERDB_ERR. */
+int superdb_set_opts(superdb_t *db, const char *key, const void *val, size_t vlen,
+                     int64_t ttl_ms, int flags, void **old, size_t *old_len);
+/* Sets every pair atomically. 0 = ok, SUPERDB_ERR. */
+int superdb_mset(superdb_t *db, size_t n, const char *const *keys,
+                 const void *const *vals, const size_t *vlens);
+/* Appends to a string (creating it), keeping the TTL. Returns the new length. */
+int64_t superdb_append(superdb_t *db, const char *key, const void *val, size_t vlen);
+int64_t superdb_strlen(superdb_t *db, const char *key);  /* 0 if missing */
+/* Fetches and deletes a string. 1 = found (*out malloc'd), 0 = missing. */
+int superdb_getdel(superdb_t *db, const char *key, void **out, size_t *out_len);
+
 int superdb_del(superdb_t *db, const char *key);      /* 1=deleted 0=missing (any type) */
 int superdb_exists(superdb_t *db, const char *key);  /* 1=yes 0=no */
 /* superdb_type_t of the live key (SUPERDB_T_NONE if missing). */
@@ -138,6 +159,10 @@ int superdb_hget(superdb_t *db, const char *key, const void *field, size_t flen,
                  void **out, size_t *out_len);      /* 1=found 0=missing */
 int superdb_hdel(superdb_t *db, const char *key, const void *field, size_t flen);
 int64_t superdb_hlen(superdb_t *db, const char *key);
+/* Adds by to an integer field (missing = 0). *result gets the new value.
+ * 0 = ok, SUPERDB_WRONGTYPE or SUPERDB_ERR (not an integer / overflow). */
+int superdb_hincrby(superdb_t *db, const char *key, const void *field, size_t flen,
+                    int64_t by, int64_t *result);
 /* Interleaved field, value pairs in out->items. */
 int superdb_hgetall(superdb_t *db, const char *key, superdb_items_t *out);
 
@@ -147,6 +172,39 @@ int superdb_srem(superdb_t *db, const char *key, const void *member, size_t mlen
 int superdb_sismember(superdb_t *db, const char *key, const void *member, size_t mlen);
 int64_t superdb_scard(superdb_t *db, const char *key);
 int superdb_smembers(superdb_t *db, const char *key, superdb_items_t *out);
+
+/* ---- sorted sets ---- Members are binary-safe (max 65535 bytes), ordered by
+ * score, then by bytes. Scores are doubles; infinities allowed, NaN rejected.
+ * Files containing sorted sets cannot be opened by SuperDB 2.0. */
+/* flags: 0, SUPERDB_NX or SUPERDB_XX. Returns 1 added, 2 score changed,
+ * 0 nothing changed. */
+int superdb_zadd(superdb_t *db, const char *key, double score,
+                 const void *member, size_t mlen, int flags);
+int superdb_zincrby(superdb_t *db, const char *key, double by,
+                    const void *member, size_t mlen, double *result); /* 0=ok */
+int superdb_zrem(superdb_t *db, const char *key, const void *member, size_t mlen); /* 1=removed */
+int superdb_zscore(superdb_t *db, const char *key, const void *member, size_t mlen,
+                   double *score);                       /* 1=found 0=missing */
+/* 0-based position from the lowest score (highest if reverse). 1=found 0=missing */
+int superdb_zrank(superdb_t *db, const char *key, const void *member, size_t mlen,
+                  int reverse, int64_t *rank);
+int64_t superdb_zcard(superdb_t *db, const char *key);
+/* Members by rank, inclusive indices as in LRANGE. reverse = highest first.
+ * If scores is non-NULL it receives a malloc'd array parallel to out->items
+ * (NULL when empty; free with superdb_free). 0 = ok. */
+int superdb_zrange(superdb_t *db, const char *key, int64_t start, int64_t stop,
+                   int reverse, superdb_items_t *out, double **scores);
+/* Members with min <= score <= max (minex/maxex make a bound exclusive).
+ * Skips offset results, returns at most limit (< 0 = no limit). 0 = ok. */
+int superdb_zrangebyscore(superdb_t *db, const char *key, double min, int minex,
+                          double max, int maxex, int reverse, int64_t offset,
+                          int64_t limit, superdb_items_t *out, double **scores);
+int64_t superdb_zcount(superdb_t *db, const char *key, double min, int minex,
+                       double max, int maxex);
+/* Removes the lowest (highest if highest != 0) member. 1 = popped (*member
+ * malloc'd), 0 = missing key. */
+int superdb_zpop(superdb_t *db, const char *key, int highest,
+                 void **member, size_t *mlen, double *score);
 
 void superdb_free_items(superdb_items_t *it);
 

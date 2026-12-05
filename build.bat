@@ -59,6 +59,8 @@ gcc %CFLAGS% tests\test_resp.c src\proto\superdb_resp.o -o tests\test_resp.exe
 if errorlevel 1 exit /b 1
 gcc %CFLAGS% tests\test_types.c %CORE% -o tests\test_types.exe
 if errorlevel 1 exit /b 1
+gcc %CFLAGS% tests\test_zset.c %CORE% -o tests\test_zset.exe
+if errorlevel 1 exit /b 1
 gcc %CFLAGS% tests\test_txn.c %CORE% -o tests\test_txn.exe
 if errorlevel 1 exit /b 1
 gcc %CFLAGS% tests\test_compact.c %CORE% -o tests\test_compact.exe
@@ -77,6 +79,8 @@ if errorlevel 1 exit /b 1
 tests\test_resp.exe
 if errorlevel 1 exit /b 1
 tests\test_types.exe
+if errorlevel 1 exit /b 1
+tests\test_zset.exe
 if errorlevel 1 exit /b 1
 tests\test_txn.exe
 if errorlevel 1 exit /b 1

@@ -7,6 +7,7 @@
 #include "superdb.h"
 #include "superdb_cmd.h"
 #include "superdb_resp.h"
+#include "superdb_thread.h"
 
 #define CHECK(c, msg) do { \
     if (!(c)) { printf("FAIL: %s (line %d)\n", msg, __LINE__); return 1; } \
@@ -42,6 +43,55 @@ static int expect(sdb_ctx_t *ctx, sdb_session_t *s, const char *line, const char
     if (!ok) printf("  [%s] got: %s\n  want: %s\n", line, r ? r : "(null)", want);
     free(r);
     return ok;
+}
+
+/* Like expect(), but splits on spaces without the inline parser's SET tail
+ * joining, the way a RESP client sends options. */
+static int expectv(sdb_ctx_t *ctx, sdb_session_t *s, const char *line, const char *want) {
+    char buf[512];
+    char **av = (char**)calloc(32, sizeof *av);
+    size_t *al = (size_t*)calloc(32, sizeof *al);
+    int argc = 0, quit = 0, ok;
+    char *tok;
+    sbuf_t out;
+    snprintf(buf, sizeof buf, "%s", line);
+    for (tok = strtok(buf, " "); tok && argc < 32; tok = strtok(NULL, " ")) {
+        al[argc] = strlen(tok);
+        av[argc] = (char*)malloc(al[argc] + 1);
+        memcpy(av[argc], tok, al[argc] + 1);
+        argc++;
+    }
+    sb_init(&out);
+    if (!sdb_dispatch(ctx, s, av, al, argc, &out, &quit)) sdb_free_argv(av, al, argc);
+    ok = out.len == strlen(want) && memcmp(out.data, want, out.len) == 0;
+    if (!ok) printf("  [%s] got: %.*s\n  want: %s\n", line, (int)out.len, out.data, want);
+    sb_free(&out);
+    return ok;
+}
+
+#define TXN_ROUNDS 300
+
+typedef struct { sdb_ctx_t *ctx; int bad; } hammer_t;
+
+static void hammer(void *arg) {
+    hammer_t *h = (hammer_t*)arg;
+    sdb_session_t s;
+    int i;
+    sdb_session_init(&s, h->ctx);
+    for (i = 0; i < TXN_ROUNDS; i++) {
+        char *r;
+        free(R(h->ctx, &s, "MULTI", NULL));
+        free(R(h->ctx, &s, "INCR hammer", NULL));
+        free(R(h->ctx, &s, "INCR hammer", NULL));
+        r = R(h->ctx, &s, "EXEC", NULL);
+        /* isolation: nothing runs between the two queued increments */
+        {
+            long long a = 0, b = 0;
+            if (!r || sscanf(r, "*2\r\n:%lld\r\n:%lld", &a, &b) != 2 || b != a + 1) h->bad++;
+        }
+        free(r);
+    }
+    sdb_session_free(&s);
 }
 
 static int contains(sdb_ctx_t *ctx, sdb_session_t *s, const char *line, const char *needle) {
@@ -148,8 +198,109 @@ int main(void) {
           "SCAN with MATCH walks to completion in one call");
     CHECK(expect(ctx, &s, "SCAN xyz", "-ERR invalid cursor\r\n"), "SCAN rejects a bad cursor");
 
+    /* ---- strings added in 2.1 ---- */
+    CHECK(expectv(ctx, &s, "SET o 1 NX", "+OK\r\n"), "SET NX on a new key");
+    CHECK(expectv(ctx, &s, "SET o 2 NX", "$-1\r\n"), "SET NX skips an existing key");
+    CHECK(expectv(ctx, &s, "SET nokey 2 XX", "$-1\r\n"), "SET XX skips a missing key");
+    CHECK(expectv(ctx, &s, "SET o 3 XX GET EX 100", "$1\r\n1\r\n"), "SET GET returns the old value");
+    CHECK(expectv(ctx, &s, "SET o 4 KEEPTTL", "+OK\r\n"), "SET KEEPTTL");
+    CHECK(expectv(ctx, &s, "TTL o", ":100\r\n"), "TTL survived KEEPTTL");
+    CHECK(expectv(ctx, &s, "SET o 5", "+OK\r\n"), "plain SET");
+    CHECK(expectv(ctx, &s, "TTL o", ":-1\r\n"), "plain SET clears the TTL");
+    CHECK(expectv(ctx, &s, "SET o 5 NX XX", "-ERR syntax error\r\n"), "NX and XX conflict");
+    CHECK(expectv(ctx, &s, "SET o 5 EX 9223372036854775807", "-ERR invalid expire time\r\n"),
+          "overflowing TTL rejected");
+    CHECK(expectv(ctx, &s, "EXPIRE o 9223372036854775807", "-ERR invalid expire time\r\n"),
+          "overflowing EXPIRE rejected");
+    CHECK(expectv(ctx, &s, "SETEX o 50 v", "+OK\r\n"), "SETEX");
+    CHECK(expectv(ctx, &s, "TTL o", ":50\r\n"), "SETEX set the TTL");
+    CHECK(expectv(ctx, &s, "APPEND o wxyz", ":5\r\n"), "APPEND");
+    CHECK(expectv(ctx, &s, "TTL o", ":50\r\n"), "APPEND keeps the TTL");
+    CHECK(expectv(ctx, &s, "STRLEN o", ":5\r\n"), "STRLEN");
+    CHECK(expectv(ctx, &s, "GETDEL o", "$5\r\nvwxyz\r\n"), "GETDEL returns the value");
+    CHECK(expectv(ctx, &s, "GETDEL o", "$-1\r\n"), "GETDEL removed it");
+    CHECK(expectv(ctx, &s, "MSET p 1 q 2", "+OK\r\n"), "MSET");
+    CHECK(expectv(ctx, &s, "MGET p nokey q", "*3\r\n$1\r\n1\r\n$-1\r\n$1\r\n2\r\n"), "MGET");
+    CHECK(expectv(ctx, &s, "DECR p", ":0\r\n"), "DECR");
+    CHECK(expectv(ctx, &s, "DECRBY p 5", ":-5\r\n"), "DECRBY");
+    CHECK(expectv(ctx, &s, "SET big 9223372036854775807", "+OK\r\n"), "SET INT64_MAX");
+    CHECK(expectv(ctx, &s, "INCR big", "-ERR increment or decrement would overflow\r\n"),
+          "INCR refuses to overflow");
+    CHECK(expectv(ctx, &s, "UNLINK p q big", ":3\r\n"), "UNLINK");
+
+    /* ---- list / hash / set helpers ---- */
+    CHECK(expectv(ctx, &s, "RPUSH li a b c", ":3\r\n"), "RPUSH");
+    CHECK(expectv(ctx, &s, "LINDEX li -1", "$1\r\nc\r\n"), "LINDEX from the end");
+    CHECK(expectv(ctx, &s, "LINDEX li 3", "$-1\r\n"), "LINDEX out of range");
+    CHECK(expectv(ctx, &s, "HSET hh f v", ":1\r\n"), "HSET");
+    CHECK(expectv(ctx, &s, "HEXISTS hh f", ":1\r\n"), "HEXISTS");
+    CHECK(expectv(ctx, &s, "HKEYS hh", "*1\r\n$1\r\nf\r\n"), "HKEYS");
+    CHECK(expectv(ctx, &s, "HVALS hh", "*1\r\n$1\r\nv\r\n"), "HVALS");
+    CHECK(expectv(ctx, &s, "HMGET hh f g", "*2\r\n$1\r\nv\r\n$-1\r\n"), "HMGET");
+    CHECK(expectv(ctx, &s, "HINCRBY hh n 7", ":7\r\n"), "HINCRBY creates the field");
+    CHECK(expectv(ctx, &s, "HINCRBY hh n -9", ":-2\r\n"), "HINCRBY adds");
+    CHECK(expectv(ctx, &s, "HINCRBY hh f 1", "-ERR hash value is not an integer\r\n"),
+          "HINCRBY on text");
+    CHECK(expectv(ctx, &s, "SADD s1 a b", ":2\r\n"), "SADD s1");
+    CHECK(expectv(ctx, &s, "SADD s2 b c", ":2\r\n"), "SADD s2");
+    CHECK(expectv(ctx, &s, "SINTER s1 s2", "*1\r\n$1\r\nb\r\n"), "SINTER");
+    CHECK(expectv(ctx, &s, "SDIFF s1 s2", "*1\r\n$1\r\na\r\n"), "SDIFF");
+    CHECK(expectv(ctx, &s, "SUNION s1 s2 nokey",
+                  "*3\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\nc\r\n"), "SUNION");
+    CHECK(expectv(ctx, &s, "SINTER s1 li",
+                  "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"),
+          "SINTER type check");
+
+    /* ---- sorted sets ---- */
+    CHECK(expectv(ctx, &s, "ZADD z 10 ann 20 bob 15 cat", ":3\r\n"), "ZADD");
+    CHECK(expectv(ctx, &s, "ZADD z CH 25 ann 1 dan", ":2\r\n"), "ZADD CH counts changes");
+    CHECK(expectv(ctx, &s, "ZADD z NX 99 ann", ":0\r\n"), "ZADD NX");
+    CHECK(expectv(ctx, &s, "ZADD z XX 99 nobody", ":0\r\n"), "ZADD XX");
+    CHECK(expectv(ctx, &s, "ZADD z 1 ok nan bad", "-ERR value is not a valid float\r\n"),
+          "ZADD rejects NaN");
+    CHECK(expectv(ctx, &s, "ZCARD z", ":4\r\n"), "a rejected ZADD wrote nothing");
+    CHECK(expectv(ctx, &s, "TYPE z", "+zset\r\n"), "TYPE zset");
+    CHECK(expectv(ctx, &s, "ZSCORE z ann", "$2\r\n25\r\n"), "ZSCORE");
+    CHECK(expectv(ctx, &s, "ZINCRBY z 0.5 dan", "$3\r\n1.5\r\n"), "ZINCRBY");
+    CHECK(expectv(ctx, &s, "ZRANK z dan", ":0\r\n"), "ZRANK");
+    CHECK(expectv(ctx, &s, "ZREVRANK z ann", ":0\r\n"), "ZREVRANK");
+    CHECK(expectv(ctx, &s, "ZRANK z nobody", "$-1\r\n"), "ZRANK missing");
+    CHECK(expectv(ctx, &s, "ZREVRANGE z 0 1 WITHSCORES",
+                  "*4\r\n$3\r\nann\r\n$2\r\n25\r\n$3\r\nbob\r\n$2\r\n20\r\n"), "leaderboard");
+    CHECK(expectv(ctx, &s, "ZRANGE z 0 0", "*1\r\n$3\r\ndan\r\n"), "ZRANGE");
+    CHECK(expectv(ctx, &s, "ZRANGEBYSCORE z (15 +inf", "*2\r\n$3\r\nbob\r\n$3\r\nann\r\n"),
+          "ZRANGEBYSCORE exclusive");
+    CHECK(expectv(ctx, &s, "ZREVRANGEBYSCORE z +inf -inf LIMIT 1 2",
+                  "*2\r\n$3\r\nbob\r\n$3\r\ncat\r\n"), "ZREVRANGEBYSCORE LIMIT");
+    CHECK(expectv(ctx, &s, "ZCOUNT z 15 20", ":2\r\n"), "ZCOUNT");
+    CHECK(expectv(ctx, &s, "ZPOPMAX z", "*2\r\n$3\r\nann\r\n$2\r\n25\r\n"), "ZPOPMAX");
+    CHECK(expectv(ctx, &s, "ZPOPMIN z 9",
+                  "*6\r\n$3\r\ndan\r\n$3\r\n1.5\r\n$3\r\ncat\r\n$2\r\n15\r\n$3\r\nbob\r\n$2\r\n20\r\n"),
+          "ZPOPMIN count");
+    CHECK(expectv(ctx, &s, "EXISTS z", ":0\r\n"), "an emptied zset is removed");
+    CHECK(expectv(ctx, &s, "ZADD li 1 x",
+                  "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"),
+          "ZADD type check");
+
+    /* ---- EXEC: read-only batches stay out of the log; writers are isolated ---- */
+    {
+        size_t before = superdb_log_size(db);
+        hammer_t a, b;
+        sdb_thread_t t;
+        expectv(ctx, &s, "MULTI", "+OK\r\n");
+        expectv(ctx, &s, "DBSIZE", "+QUEUED\r\n");
+        free(R(ctx, &s, "EXEC", NULL));
+        CHECK(superdb_log_size(db) == before, "read-only EXEC writes nothing");
+        a.ctx = b.ctx = ctx; a.bad = b.bad = 0;
+        CHECK(sdb_thread_start(&t, hammer, &a) == 0, "start second client");
+        hammer(&b);
+        sdb_thread_join(&t);
+        CHECK(a.bad == 0 && b.bad == 0, "concurrent EXECs never interleave");
+        CHECK(expectv(ctx, &s, "GET hammer", "$4\r\n1200\r\n"), "no increment lost");
+    }
+
     /* ---- admin ---- */
-    CHECK(contains(ctx, &s, "INFO", "superdb_version:2.0.0"), "INFO has version");
+    CHECK(contains(ctx, &s, "INFO", "superdb_version:2.1.0"), "INFO has version");
     CHECK(contains(ctx, &s, "INFO", "keys:"), "INFO has keys");
     CHECK(contains(ctx, &s, "INFO", "cmdstat_get:calls="), "INFO has command stats");
     CHECK(contains(ctx, &s, "COMMAND", "*"), "COMMAND lists commands");

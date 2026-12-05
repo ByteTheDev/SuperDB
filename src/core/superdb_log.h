@@ -8,6 +8,7 @@
  *   op 6/7 LPUSH/RPUSH val  | op 8/9 LPOP/RPOP        (no val)
  *   op 10 HSET val=[u32 flen][field][value]  | op 11 HDEL val=field
  *   op 12 SADD val=member   | op 13 SREM val=member
+ *   op 14 ZADD val=[u64 IEEE-754 score][member] | op 15 ZREM val=member  (2.1+)
  * Every record carries the key's current expire_at, so replay is order-exact.
  * Records between TXN_BEGIN and TXN_COMMIT apply only when the commit is present.
  * Private to SuperDB core. */
@@ -34,6 +35,8 @@
 #define SDB_OP_HDEL    11
 #define SDB_OP_SADD    12
 #define SDB_OP_SREM    13
+#define SDB_OP_ZADD    14
+#define SDB_OP_ZREM    15
 #define SDB_MAX_KEY    65535
 #define SDB_MAX_VAL    (64u*1024u*1024u)
 
@@ -50,6 +53,7 @@ int sdb_write_rec(FILE *w, unsigned op, int64_t expire_at,
 int sdb_encode_rec(sdb_buf_t *b, unsigned op, int64_t expire_at,
                    const char *key, size_t klen, const void *val, size_t vlen);
 /* HSET payload: [u32 flen][field][value]. b must be empty on entry. */
+int sdb_pack_zadd(sdb_buf_t *b, double score, const void *m, size_t ml);
 int sdb_pack_hset(sdb_buf_t *b, const void *f, size_t fl, const void *v, size_t vl);
 
 /* Log a mutation: write record, mirror into a background rewrite if one runs,
