@@ -87,14 +87,14 @@ CMake alternative: `cmake -B build && cmake --build build` (see
 
 | Group | Commands |
 |---|---|
-| Strings | `SET` (`EX`/`PX`/`KEEPTTL`, `NX`/`XX`, `GET`) `SETEX` `PSETEX` `SETNX` `GET` `GETSET` `GETDEL` `MGET` `MSET` `MSETNX` `APPEND` `STRLEN` `INCR` `INCRBY` `DECR` `DECRBY` |
-| Keys | `DEL` `UNLINK` `EXISTS` `KEYS` `SCAN` `TYPE` `RENAME` `EXPIRE` `PEXPIRE` `EXPIREAT` `PERSIST` `TTL` `PTTL` |
-| Lists | `LPUSH` `RPUSH` `LPOP` `RPOP` `LLEN` `LRANGE` `LINDEX` |
-| Hashes | `HSET` `HGET` `HMGET` `HDEL` `HLEN` `HEXISTS` `HKEYS` `HVALS` `HGETALL` `HINCRBY` |
-| Sets | `SADD` `SREM` `SISMEMBER` `SCARD` `SMEMBERS` `SINTER` `SUNION` `SDIFF` |
-| Sorted sets | `ZADD` `ZINCRBY` `ZREM` `ZSCORE` `ZRANK` `ZREVRANK` `ZCARD` `ZCOUNT` `ZRANGE` `ZREVRANGE` `ZRANGEBYSCORE` `ZREVRANGEBYSCORE` `ZPOPMIN` `ZPOPMAX` |
+| Strings | `SET` (`EX`/`PX`/`KEEPTTL`, `NX`/`XX`, `GET`) `SETEX` `PSETEX` `SETNX` `GET` `GETSET` `GETDEL` `GETEX` `MGET` `MSET` `MSETNX` `APPEND` `STRLEN` `GETRANGE` `SETRANGE` `INCR` `INCRBY` `INCRBYFLOAT` `DECR` `DECRBY` `SETBIT` `GETBIT` `BITCOUNT` |
+| Keys | `DEL` `UNLINK` `EXISTS` `KEYS` `SCAN` `TYPE` `RENAME` `EXPIRE` `PEXPIRE` `EXPIREAT` `PERSIST` `TTL` `PTTL` `EXPIRETIME` `PEXPIRETIME` `COPY` `RANDOMKEY` `TOUCH` |
+| Lists | `LPUSH` `RPUSH` `LPUSHX` `RPUSHX` `LPOP` `RPOP` (with count) `LLEN` `LRANGE` `LINDEX` `LSET` `LTRIM` `LREM` `LINSERT` `LMOVE` `RPOPLPUSH` |
+| Hashes | `HSET` `HGET` `HMGET` `HDEL` `HLEN` `HEXISTS` `HKEYS` `HVALS` `HGETALL` `HINCRBY` `HINCRBYFLOAT` `HSETNX` `HMSET` `HSTRLEN` `HSCAN` |
+| Sets | `SADD` `SREM` `SISMEMBER` `SCARD` `SMEMBERS` `SINTER` `SUNION` `SDIFF` `SINTERSTORE` `SUNIONSTORE` `SDIFFSTORE` `SPOP` `SRANDMEMBER` `SMOVE` `SSCAN` |
+| Sorted sets | `ZADD` `ZINCRBY` `ZREM` `ZSCORE` `ZRANK` `ZREVRANK` `ZCARD` `ZCOUNT` `ZRANGE` `ZREVRANGE` `ZRANGEBYSCORE` `ZREVRANGEBYSCORE` `ZPOPMIN` `ZPOPMAX` `ZREMRANGEBYRANK` `ZREMRANGEBYSCORE` `ZMSCORE` `ZUNIONSTORE` `ZINTERSTORE` `ZSCAN` |
 | Transactions | `MULTI` `EXEC` `DISCARD` |
-| Server | `PING` `ECHO` `AUTH` `INFO` `SLOWLOG` `DBSIZE` `FLUSHALL` `COMPACT` `BGREWRITEAOF` `BACKUP` `QUIT` `SHUTDOWN` |
+| Server | `PING` `ECHO` `AUTH` `CLIENT` `SELECT` `TIME` `INFO` `SLOWLOG` `DBSIZE` `FLUSHALL` `COMPACT` `BGREWRITEAOF` `BACKUP` `QUIT` `SHUTDOWN` |
 
 Exact syntax: [`docs/PROTOCOL.md`](docs/PROTOCOL.md). A leaderboard:
 
@@ -106,6 +106,33 @@ ZREVRANGE scores 0 9 WITHSCORES
 
 Values are **binary-safe** (can contain `\0`, newlines). Keys are C
 strings up to 64 KB (no embedded NUL).
+
+## What's new in 2.2
+
+**Speed** (same durability guarantees):
+
+- **Group commit.** The server used to `fsync` once per command. Writes from
+  every connection, and every request in a pipeline, now share one `fsync`
+  (leader/follower, the `fsync` runs outside the db lock). A 100-deep SET
+  pipeline went from ~5k to ~100k+ durable ops/s; 32 concurrent clients doing
+  one SET at a time went from ~5.7k to ~28k. `kill -9` after the last ack loses
+  nothing (verified: 80,000 of 80,000 keys back after restart).
+- Replies to pipelined requests leave in one `send()` instead of one per command.
+- Requests parse into a single allocation (was ~5 `malloc`s each); command lookup
+  is a hash instead of a linear scan; CRC32 is slice-by-8. ~30% fewer
+  instructions per request.
+- New `--fsync always|everysec|no` server flag, and a public
+  `superdb_set_group_commit()` / `superdb_commit()` pair for embedders with many
+  writer threads.
+- `bench/bench_net.c`: pipelined, multi-client TCP load generator.
+
+**Commands** (42 new): `GETRANGE` `SETRANGE` `INCRBYFLOAT` `GETEX` `SETBIT`
+`GETBIT` `BITCOUNT` `COPY` `RANDOMKEY` `EXPIRETIME` `LSET` `LTRIM` `LREM`
+`LINSERT` `LMOVE` `RPOPLPUSH` `LPUSHX` `LPOP key count` `HSETNX` `HMSET`
+`HINCRBYFLOAT` `SPOP` `SRANDMEMBER` `SMOVE` `S*STORE` `ZUNIONSTORE`
+`ZINTERSTORE` `ZREMRANGEBY*` `ZMSCORE` `SSCAN`/`HSCAN`/`ZSCAN`, and `CLIENT` /
+`SELECT` / `TIME` so stock Redis client libraries connect cleanly. Multi-record
+commands run as one atomic log transaction.
 
 ## What's new in 2.1
 
@@ -146,7 +173,8 @@ binary safety.
          └───────────────────┘
 ```
 
-- **Write:** append record + `fflush` + `fsync` (`sync_writes=1`).
+- **Write:** append record + `fflush` + `fsync` (`sync_writes=1`); the server
+  shares one `fsync` across concurrent/pipelined writes (group commit).
 - **Read:** hash lookup; lazy expiry check.
 - **Open:** replay log, verify CRC per record, **truncate torn tail**
   (crash mid-write is recovered automatically — verified by test).

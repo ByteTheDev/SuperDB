@@ -253,13 +253,14 @@ static int command_fuzz(const char *path, int ops) {
             sbuf_t o2; char **av = NULL; size_t *ql = NULL; int qc = 0; int qq = 0;
             const char *m = "MULTI", *e = "EXEC";
             arg_t ma = {m, 5}, ea = {e, 4};
-            char *r1 = build_resp(&ma, 1, &reqlen);
-            char *r2 = build_resp(&ea, 1, &reqlen);
+            size_t l1, l2;
+            char *r1 = build_resp(&ma, 1, &l1);
+            char *r2 = build_resp(&ea, 1, &l2);   /* not NUL-terminated: use the lengths */
             sb_init(&o2);
-            sdb_parse_resp(r1, strlen(r1), &av, &ql, &qc, &consumed);
+            sdb_parse_resp(r1, l1, &av, &ql, &qc, &consumed);
             sdb_dispatch(ctx, &s, av, ql, qc, &o2, &qq); sdb_free_argv(av, ql, qc);
             sb_free(&o2);
-            sdb_parse_resp(r2, strlen(r2), &av, &ql, &qc, &consumed);
+            sdb_parse_resp(r2, l2, &av, &ql, &qc, &consumed);
             sb_init(&o2);
             sdb_dispatch(ctx, &s, av, ql, qc, &o2, &qq); sdb_free_argv(av, ql, qc);
             sb_free(&o2);

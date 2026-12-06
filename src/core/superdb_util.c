@@ -117,6 +117,27 @@ void sdb_fsync(FILE *f) {
 #endif
 }
 
+int sdb_dup_flushed(FILE *f) {
+    if (!f) return -1;
+    fflush(f);
+#ifdef _WIN32
+    return _dup(_fileno(f));
+#else
+    return dup(fileno(f));
+#endif
+}
+
+void sdb_sync_fd(int fd) {
+    if (fd < 0) return;
+#ifdef _WIN32
+    _commit(fd);
+    _close(fd);
+#else
+    fsync(fd);
+    close(fd);
+#endif
+}
+
 void sdb_buf_log(FILE *f) {
     if (f) setvbuf(f, NULL, _IOFBF, SDB_LOG_BUF);
 }

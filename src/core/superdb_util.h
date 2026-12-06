@@ -27,6 +27,11 @@ uint64_t sdb_hash_len(const char *s, size_t n);  /* FNV-1a 64 */
 size_t   sdb_pow2(size_t n);
 
 void sdb_fsync(FILE *f);              /* fflush + OS fsync */
+/* Group-commit support: fflush f and return a duplicate OS handle for it (-1 on
+ * failure). The duplicate can be fsynced with no lock held and stays valid even
+ * if f is closed or replaced meanwhile. Release it with sdb_sync_fd. */
+int  sdb_dup_flushed(FILE *f);
+void sdb_sync_fd(int fd);             /* fsync fd, then close it */
 void sdb_buf_log(FILE *f);            /* 1MB fully-buffered stdio */
 int  sdb_truncate(FILE *f, long len); /* shrink open file, 0 = ok */
 int  sdb_replace(const char *tmp, const char *dst); /* rename-over, 0 = ok */

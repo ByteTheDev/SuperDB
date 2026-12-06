@@ -41,6 +41,11 @@ int sdb_parse_resp(const char *buf, size_t len,
 int sdb_parse_inline(const char *buf, size_t len,
                      char ***argv, size_t **arglen,
                      int *argc, size_t *consumed);
+/* argv, arglen and the argument bytes live in ONE malloc block (every arg is
+ * NUL-terminated). sdb_free_argv frees it; never free the pieces separately. */
 void sdb_free_argv(char **argv, size_t *arglen, int argc);
+/* Builds such a block from n (bytes, length) pairs. 0 = ok, -1 = out of memory. */
+int  sdb_argv_make(const char *const *args, const size_t *lens, int n,
+                   char ***argv, size_t **arglen);
 
 #endif

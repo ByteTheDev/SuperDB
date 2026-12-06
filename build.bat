@@ -61,6 +61,8 @@ gcc %CFLAGS% tests\test_types.c %CORE% -o tests\test_types.exe
 if errorlevel 1 exit /b 1
 gcc %CFLAGS% tests\test_zset.c %CORE% -o tests\test_zset.exe
 if errorlevel 1 exit /b 1
+gcc %CFLAGS% tests\test_group.c %CORE% -o tests\test_group.exe
+if errorlevel 1 exit /b 1
 gcc %CFLAGS% tests\test_txn.c %CORE% -o tests\test_txn.exe
 if errorlevel 1 exit /b 1
 gcc %CFLAGS% tests\test_compact.c %CORE% -o tests\test_compact.exe
@@ -68,6 +70,8 @@ if errorlevel 1 exit /b 1
 gcc %CFLAGS% tests\test_repl.c %CORE% -o tests\test_repl.exe
 if errorlevel 1 exit /b 1
 gcc %CFLAGS% tests\test_cmd.c %CMDOBJ% %NETOBJ% %CORE% -o tests\test_cmd.exe -lws2_32
+if errorlevel 1 exit /b 1
+gcc %CFLAGS% tests\test_ext.c %CMDOBJ% %NETOBJ% %CORE% -o tests\test_ext.exe -lws2_32
 if errorlevel 1 exit /b 1
 gcc %CFLAGS% tests\test_fuzz.c %CMDOBJ% %NETOBJ% %CORE% -o tests\test_fuzz.exe -lws2_32
 if errorlevel 1 exit /b 1
@@ -82,6 +86,8 @@ tests\test_types.exe
 if errorlevel 1 exit /b 1
 tests\test_zset.exe
 if errorlevel 1 exit /b 1
+tests\test_group.exe
+if errorlevel 1 exit /b 1
 tests\test_txn.exe
 if errorlevel 1 exit /b 1
 tests\test_compact.exe
@@ -89,6 +95,8 @@ if errorlevel 1 exit /b 1
 tests\test_repl.exe
 if errorlevel 1 exit /b 1
 tests\test_cmd.exe
+if errorlevel 1 exit /b 1
+tests\test_ext.exe
 if errorlevel 1 exit /b 1
 tests\test_fuzz.exe
 if errorlevel 1 exit /b 1

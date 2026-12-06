@@ -24,11 +24,12 @@ src/
   cli/                  user-facing entry points (thin)
     cli.c               arg parsing + REPL
     superdb_tool.c      `superdb` project manager + offline toolkit
-tests/                  test_basic (CRUD/persist), test_batch (group commit),
+tests/                  test_basic (CRUD/persist), test_batch (batch API), test_group
+                        (multi-writer group commit), test_ext (extended commands),
                         test_zset (sorted sets vs. a brute-force model),
                         test_resp (protocol unit tests, no db needed),
                         test_tool.sh (CLI roundtrip)
-bench/                  bench_sdb, bench_sqlite, probe_fsync
+bench/                  bench_sdb, bench_net (TCP), bench_sqlite, probe_fsync
 examples/               example (embed), batch (group commit), demo.sdbc (script)
 editors/vscode-superdb/ VS Code extension (.sdb inspector, grammar, commands)
 tools/                  OS installers + .sdb file-association files
@@ -46,6 +47,16 @@ client --RESP--> server.c --argv--> superdb_cmd --superdb_*--> superdb.c
 `sdb_dispatch()` in the command layer. `superdb_resp` never touches the db at
 all, which is why it has fast dependency-free unit tests. The replica client in
 `src/net/superdb_repl.*` feeds primary log bytes into the same core.
+
+## Group commit
+
+`superdb_set_group_commit(db, 1)` makes writes append-only (no inline fsync);
+each writer then calls `superdb_commit()` before acknowledging its client.
+The first committer becomes the *leader*: it flushes, duplicates the log
+descriptor and fsyncs it **with the db lock released**, so other threads keep
+appending while it waits on the disk. Committers whose data is already covered
+by an fsync in flight wait on a condition variable instead of issuing their own.
+`server.c` accumulates a whole read burst's replies, commits once, then sends.
 
 ## Ownership rules
 

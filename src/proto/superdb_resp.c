@@ -79,79 +79,111 @@ int sdb_cmd_eq(const char *a, const char *b) {
 
 /* ---------- request parsing ---------- */
 
+/* Parses a decimal at p (stopping at end), requiring it to be followed by \r or
+ * \n. Returns the number of digits, or 0 if there are none / it is too long. */
+static size_t scan_num(const char *p, const char *end, long *out) {
+    const char *q = p;
+    long v = 0;
+    while (q < end && *q >= '0' && *q <= '9') {
+        if (q - p >= 10) return 0;
+        v = v * 10 + (*q - '0');
+        q++;
+    }
+    if (q == p || q >= end || (*q != '\r' && *q != '\n')) return 0;
+    *out = v;
+    return (size_t)(q - p);
+}
+
+/* Builds the single-allocation argv block: [char*[n]] [size_t[n]] [bytes...].
+ * Every arg is NUL-terminated. Free with sdb_free_argv (one free). */
+int sdb_argv_make(const char *const *args, const size_t *lens, int n,
+                  char ***argv, size_t **arglen) {
+    size_t total = (size_t)n * (sizeof(char*) + sizeof(size_t)), i;
+    char *blk, *d;
+    char **av;
+    size_t *al;
+    for (i = 0; i < (size_t)n; i++) total += lens[i] + 1;
+    blk = (char*)malloc(total ? total : 1);
+    if (!blk) return -1;
+    av = (char**)blk;
+    al = (size_t*)(blk + (size_t)n * sizeof(char*));
+    d = blk + (size_t)n * (sizeof(char*) + sizeof(size_t));
+    for (i = 0; i < (size_t)n; i++) {
+        av[i] = d;
+        al[i] = lens[i];
+        if (lens[i]) memcpy(d, args[i], lens[i]);
+        d[lens[i]] = '\0';
+        d += lens[i] + 1;
+    }
+    *argv = av; *arglen = al;
+    return 0;
+}
+
 int sdb_parse_resp(const char *p, size_t len,
                    char ***argv, size_t **arglen,
                    int *argc, size_t *consumed) {
-    size_t pos = 0;
-    long narg, i;
-    char **av = NULL; size_t *al = NULL;
+    const char *end = p + len, *q;
+    size_t pos, data = 0, n;
+    long narg, i, v;
+    char *blk, *d;
+    char **av;
+    size_t *al;
 
     if (len < 1 || p[0] != '*') return 0;
-    /* read *<n>\r\n */
+    /* pass 1: validate the whole request without allocating */
     {
         const char *eol = memchr(p, '\n', len);
-        long v;
+        size_t dg;
         if (!eol) return 0;
-        v = strtol(p + 1, NULL, 10);
-        if (v <= 0 || v > 1024) return -1;
+        dg = scan_num(p + 1, end, &v);
+        if (!dg || v <= 0 || v > 1024) return -1;
         narg = v;
         pos = (size_t)(eol - p) + 1;
     }
-    av = (char**)calloc((size_t)narg, sizeof(*av));
-    al = (size_t*)calloc((size_t)narg, sizeof(*al));
-    if (!av || !al) { free(av); free(al); return -1; }
     for (i = 0; i < narg; i++) {
-        long blen;
         const char *eol;
-        size_t line_end;
-        if (pos >= len) { /* incomplete */
-            long j; for (j = 0; j < i; j++) free(av[j]);
-            free(av); free(al); return 0;
-        }
-        if (p[pos] != '$') {
-            long j; for (j = 0; j < i; j++) free(av[j]);
-            free(av); free(al); return -1;
-        }
+        size_t dg;
+        if (pos >= len) return 0;
+        if (p[pos] != '$') return -1;
         eol = memchr(p + pos, '\n', len - pos);
-        if (!eol) {
-            long j; for (j = 0; j < i; j++) free(av[j]);
-            free(av); free(al); return 0;
-        }
-        blen = strtol(p + pos + 1, NULL, 10);
-        if (blen < 0 || blen > 64*1024*1024) {
-            long j; for (j = 0; j < i; j++) free(av[j]);
-            free(av); free(al); return -1;
-        }
-        line_end = (size_t)(eol - p) + 1;
-        pos = line_end;
-        if (len - pos < (size_t)blen + 2) {
-            long j; for (j = 0; j < i; j++) free(av[j]);
-            free(av); free(al); return 0;
-        }
-        av[i] = (char*)malloc((size_t)blen + 1);
-        if (!av[i]) {
-            long j; for (j = 0; j < i; j++) free(av[j]);
-            free(av); free(al); return -1;
-        }
-        memcpy(av[i], p + pos, (size_t)blen);
-        av[i][blen] = '\0';
-        al[i] = (size_t)blen;
-        pos += (size_t)blen;
-        /* expect \r\n */
-        if (pos + 1 >= len || p[pos] != '\r' || p[pos+1] != '\n') {
-            /* allow bare \n? be strict: need \r\n */
-            if (!(pos < len && p[pos] == '\n')) {
-                long j; for (j = 0; j <= i; j++) free(av[j]);
-                free(av); free(al); return -1;
-            }
+        if (!eol) return 0;
+        dg = scan_num(p + pos + 1, end, &v);
+        if (!dg || v > 64*1024*1024) return -1;
+        pos = (size_t)(eol - p) + 1;
+        if (len - pos < (size_t)v + 2) return 0;
+        pos += (size_t)v;
+        if (!(p[pos] == '\r' && p[pos+1] == '\n')) {
+            if (p[pos] != '\n') return -1;
             pos += 1;
         } else pos += 2;
+        data += (size_t)v + 1;
+    }
+    /* pass 2: one allocation, copy the arguments out */
+    n = (size_t)narg;
+    blk = (char*)malloc(n * (sizeof(char*) + sizeof(size_t)) + data);
+    if (!blk) return -1;
+    av = (char**)blk;
+    al = (size_t*)(blk + n * sizeof(char*));
+    d = blk + n * (sizeof(char*) + sizeof(size_t));
+    q = memchr(p, '\n', len) + 1;
+    for (i = 0; i < narg; i++) {
+        size_t bl;
+        scan_num(q + 1, end, &v);
+        bl = (size_t)v;
+        q = memchr(q, '\n', (size_t)(end - q)) + 1;
+        av[i] = d;
+        al[i] = bl;
+        memcpy(d, q, bl);
+        d[bl] = '\0';
+        d += bl + 1;
+        q += bl;
+        q += (q[0] == '\r') ? 2 : 1;
     }
     *argv = av; *arglen = al; *argc = (int)narg; *consumed = pos;
     return 1;
 }
 
-int sdb_parse_inline(const char *buf, size_t len,
+static int parse_inline_loose(const char *buf, size_t len,
                      char ***argv, size_t **arglen,
                      int *argc, size_t *consumed) {
     const char *eol = memchr(buf, '\n', len);
@@ -250,9 +282,25 @@ int sdb_parse_inline(const char *buf, size_t len,
     return 1;
 }
 
+/* Inline (telnet) requests are a debugging path: tokenize with separate
+ * allocations, then pack into the same single-block layout as RESP. */
+int sdb_parse_inline(const char *buf, size_t len,
+                     char ***argv, size_t **arglen,
+                     int *argc, size_t *consumed) {
+    char **av = NULL; size_t *al = NULL;
+    int n = 0, r, i, rc;
+    r = parse_inline_loose(buf, len, &av, &al, &n, consumed);
+    if (r != 1) return r;
+    if (n == 0) { *argv = NULL; *arglen = NULL; *argc = 0; return 1; }
+    rc = sdb_argv_make((const char *const*)av, al, n, argv, arglen);
+    for (i = 0; i < n; i++) free(av[i]);
+    free(av); free(al);
+    if (rc != 0) return -1;
+    *argc = n;
+    return 1;
+}
+
 void sdb_free_argv(char **argv, size_t *arglen, int argc) {
-    int i;
-    if (!argv) { free(arglen); return; }
-    for (i = 0; i < argc; i++) free(argv[i]);
-    free(argv); free(arglen);
+    (void)arglen; (void)argc;
+    free(argv);   /* argv, arglen and the bytes are one block */
 }

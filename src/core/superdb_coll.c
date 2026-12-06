@@ -106,7 +106,7 @@ sdb_fent_t *sdb_ht_find(const sdb_htab_t *t, const void *f, size_t fl) {
     uint64_t h = sdb_hash_len((const char*)f, fl);
     sdb_fent_t *e = t->b[(size_t)(h & (uint64_t)(t->nb - 1))];
     while (e) {
-        if (e->h == h && e->fl == fl && memcmp(e->f, f, fl) == 0) return e;
+        if (e->h == h && e->fl == fl && (fl == 0 || memcmp(e->f, f, fl) == 0)) return e;
         e = e->next;
     }
     return NULL;
@@ -173,7 +173,7 @@ int sdb_ht_del(sdb_htab_t *t, const void *f, size_t fl) {
     size_t b = (size_t)(h & (uint64_t)(t->nb - 1));
     sdb_fent_t *e = t->b[b], *prev = NULL;
     while (e) {
-        if (e->h == h && e->fl == fl && memcmp(e->f, f, fl) == 0) {
+        if (e->h == h && e->fl == fl && (fl == 0 || memcmp(e->f, f, fl) == 0)) {
             if (prev) prev->next = e->next; else t->b[b] = e->next;
             t->count--;
             t->bytes -= e->fl + e->vl;
