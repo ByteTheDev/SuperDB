@@ -42,6 +42,11 @@ struct superdb {
     int sync_writes;
     int batch_depth;        /* >0: defer fsync until batch_end */
     int pending_sync;       /* buffered writes needing fsync */
+    int group_commit;       /* 1: writes only mark pending; callers use superdb_commit() */
+    uint64_t commit_seq;    /* dirty marks so far (group commit) */
+    uint64_t synced_seq;    /* dirty marks known durable */
+    int syncing;            /* a leader is fsyncing outside the lock */
+    sdb_cond_t sync_cv;     /* signalled when a leader finishes */
     int in_txn;             /* a TXN_BEGIN has been written and not committed */
     int replica;            /* 1: read-only mirror, no own compaction */
     uint64_t gen;           /* log layout generation (see superdb_log_gen) */

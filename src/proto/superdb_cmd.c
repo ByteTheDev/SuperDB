@@ -5,6 +5,7 @@
 #include "superdb_cmd.h"
 #include "superdb_thread.h"
 #include "superdb_util.h"
+#include "superdb_glob.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -46,6 +47,7 @@ struct sdb_ctx {
     slow_ent_t slow[SLOWLOG_MAX];
     size_t slow_head, slow_count;
     uint64_t slow_next_id;
+    uint64_t next_client_id;
 };
 
 typedef struct call call_t;
@@ -79,6 +81,12 @@ static void run_cmd(sdb_ctx_t *ctx, sdb_session_t *s, const cmd_def_t *def,
 static const char *WRONGTYPE_TXT = "WRONGTYPE Operation against a key holding the wrong kind of value";
 
 /* ---------------- argument helpers ---------------- */
+
+/* Opens a log transaction unless one is already open (EXEC opens its own). */
+typedef struct { superdb_t *db; int own; } txn_t;
+static void txn_open(txn_t *t, superdb_t *db) { t->db = db; t->own = superdb_txn_begin(db) == 0; }
+static void txn_close(txn_t *t) { if (t->own) superdb_txn_commit(t->db); }
+
 
 /* Key argument as a C string, or NULL if it contains NUL bytes. */
 static const char *karg(call_t *c, int i) {
@@ -586,7 +594,28 @@ static void h_pop(call_t *c, int front) {
     void *v = NULL;
     size_t n = 0;
     int rc;
+    int64_t want = 1, i;
     if (!k) { key_err(c); return; }
+    if (c->argc == 3) {
+        txn_t t;
+        int t_ty;
+        if (!parse_i64(c, 2, &want) || want < 0) { sb_err(c->out, "value is out of range, must be positive"); return; }
+        t_ty = superdb_type(c->ctx->db, k);
+        if (t_ty == SUPERDB_T_NONE) { sb_nil(c->out); return; }
+        if (t_ty != SUPERDB_T_LIST) { err_rc(c, SUPERDB_WRONGTYPE); return; }
+        {
+            int64_t have = superdb_llen(c->ctx->db, k);
+            if (want > have) want = have;
+        }
+        sb_array(c->out, (size_t)want);
+        txn_open(&t, c->ctx->db);
+        for (i = 0; i < want; i++) {
+            rc = front ? superdb_lpop(c->ctx->db, k, &v, &n) : superdb_rpop(c->ctx->db, k, &v, &n);
+            if (rc == 1) { sb_bulk(c->out, v, n); superdb_free(v); } else sb_nil(c->out);
+        }
+        txn_close(&t);
+        return;
+    }
     rc = front ? superdb_lpop(c->ctx->db, k, &v, &n) : superdb_rpop(c->ctx->db, k, &v, &n);
     if (rc == 1) { sb_bulk(c->out, v, n); superdb_free(v); }
     else if (rc == 0) sb_nil(c->out);
@@ -811,10 +840,10 @@ static int ref_cmp(const void *a, const void *b) {
     return x->n == y->n ? 0 : x->n < y->n ? -1 : 1;
 }
 
-/* All keys argv[1..] must be sets or missing. Replies with the error if not. */
-static int set_keys_ok(call_t *c) {
+/* All keys argv[first..] must be sets or missing. Replies with the error if not. */
+static int set_keys_ok(call_t *c, int first) {
     int i;
-    for (i = 1; i < c->argc; i++) {
+    for (i = first; i < c->argc; i++) {
         int t;
         if (!karg(c, i)) { key_err(c); return 0; }
         t = superdb_type(c->ctx->db, c->argv[i]);
@@ -823,59 +852,76 @@ static int set_keys_ok(call_t *c) {
     return 1;
 }
 
-static void h_sunion(call_t *c) {
-    superdb_items_t *its;
-    ref_t *all = NULL;
-    size_t nk = (size_t)(c->argc - 1), total = 0, n = 0, uniq = 0, i, j;
-    if (!set_keys_ok(c)) return;
-    its = (superdb_items_t*)calloc(nk, sizeof *its);
-    if (!its) { sb_err(c->out, "out of memory"); return; }
-    for (i = 0; i < nk; i++) {
-        if (superdb_smembers(c->ctx->db, c->argv[i + 1], &its[i]) < 0) goto fail;
-        total += its[i].count;
+/* Result of a set operation: refs point into the loaded member lists. */
+typedef struct { ref_t *v; size_t n; superdb_items_t *its; size_t nits; } setres_t;
+
+static void setres_free(setres_t *r) {
+    size_t i;
+    for (i = 0; i < r->nits; i++) superdb_free_items(&r->its[i]);
+    free(r->its);
+    free(r->v);
+    memset(r, 0, sizeof *r);
+}
+
+/* kind 0 = intersection of argv[first..], 1 = union, 2 = difference (first minus
+ * the rest). Returns 0 or -1 (out of memory, nothing to free). */
+static int set_eval(call_t *c, int kind, int first, setres_t *r) {
+    size_t nk = (size_t)(c->argc - first), load = kind == 1 ? nk : 1, total = 0, i, j, n = 0;
+    memset(r, 0, sizeof *r);
+    r->its = (superdb_items_t*)calloc(load, sizeof *r->its);
+    if (!r->its) return -1;
+    r->nits = load;
+    for (i = 0; i < load; i++) {
+        if (superdb_smembers(c->ctx->db, c->argv[first + (int)i], &r->its[i]) < 0) goto fail;
+        total += r->its[i].count;
     }
-    all = (ref_t*)malloc((total ? total : 1) * sizeof *all);
-    if (!all) goto fail;
-    for (i = 0; i < nk; i++)
-        for (j = 0; j < its[i].count; j++, n++) {
-            all[n].p = its[i].items[j];
-            all[n].n = its[i].lens[j];
+    r->v = (ref_t*)malloc((total ? total : 1) * sizeof *r->v);
+    if (!r->v) goto fail;
+    if (kind == 1) {
+        size_t uniq = 0;
+        for (i = 0; i < load; i++)
+            for (j = 0; j < r->its[i].count; j++, n++) { r->v[n].p = r->its[i].items[j]; r->v[n].n = r->its[i].lens[j]; }
+        qsort(r->v, n, sizeof *r->v, ref_cmp);
+        for (i = 0; i < n; i++)
+            if (!uniq || ref_cmp(&r->v[uniq - 1], &r->v[i]) != 0) r->v[uniq++] = r->v[i];
+        r->n = uniq;
+    } else {
+        for (i = 0; i < r->its[0].count; i++) {
+            int k, ok = 1;
+            for (k = first + 1; k < c->argc && ok; k++)
+                ok = (superdb_sismember(c->ctx->db, c->argv[k], r->its[0].items[i], r->its[0].lens[i]) == 1) == (kind == 0);
+            if (ok) { r->v[n].p = r->its[0].items[i]; r->v[n++].n = r->its[0].lens[i]; }
         }
-    qsort(all, n, sizeof *all, ref_cmp);
-    for (i = 0; i < n; i++)
-        if (!uniq || ref_cmp(&all[uniq - 1], &all[i]) != 0) all[uniq++] = all[i];
-    sb_array(c->out, uniq);
-    for (i = 0; i < uniq; i++) sb_bulk(c->out, all[i].p, all[i].n);
-    goto done;
+        r->n = n;
+    }
+    return 0;
 fail:
-    sb_err(c->out, "out of memory");
-done:
-    free(all);
-    for (i = 0; i < nk; i++) superdb_free_items(&its[i]);
-    free(its);
+    setres_free(r);
+    return -1;
+}
+
+static void reply_setres(call_t *c, setres_t *r) {
+    size_t i;
+    sb_array(c->out, r->n);
+    for (i = 0; i < r->n; i++) sb_bulk(c->out, r->v[i].p, r->v[i].n);
+}
+
+static void h_sunion(call_t *c) {
+    setres_t r;
+    if (!set_keys_ok(c, 1)) return;
+    if (set_eval(c, 1, 1, &r) != 0) { sb_err(c->out, "out of memory"); return; }
+    reply_setres(c, &r);
+    setres_free(&r);
 }
 
 /* SINTER keeps members of the first set found in every other set; SDIFF keeps
  * those found in none. */
 static void h_sinter_sdiff(call_t *c) {
-    int inter = sdb_cmd_eq(c->def->name, "SINTER");
-    superdb_items_t it;
-    ref_t *keep;
-    size_t i, n = 0;
-    if (!set_keys_ok(c)) return;
-    if (superdb_smembers(c->ctx->db, c->argv[1], &it) < 0) { sb_err(c->out, "out of memory"); return; }
-    keep = (ref_t*)malloc((it.count ? it.count : 1) * sizeof *keep);
-    if (!keep) { superdb_free_items(&it); sb_err(c->out, "out of memory"); return; }
-    for (i = 0; i < it.count; i++) {
-        int k, ok = 1;
-        for (k = 2; k < c->argc && ok; k++)
-            ok = (superdb_sismember(c->ctx->db, c->argv[k], it.items[i], it.lens[i]) == 1) == inter;
-        if (ok) { keep[n].p = it.items[i]; keep[n++].n = it.lens[i]; }
-    }
-    sb_array(c->out, n);
-    for (i = 0; i < n; i++) sb_bulk(c->out, keep[i].p, keep[i].n);
-    free(keep);
-    superdb_free_items(&it);
+    setres_t r;
+    if (!set_keys_ok(c, 1)) return;
+    if (set_eval(c, sdb_cmd_eq(c->def->name, "SINTER") ? 0 : 2, 1, &r) != 0) { sb_err(c->out, "out of memory"); return; }
+    reply_setres(c, &r);
+    setres_free(&r);
 }
 
 /* ---------------- sorted sets ---------------- */
@@ -1184,6 +1230,898 @@ static void h_info(call_t *c) {
     sb_free(&b);
 }
 
+/* ================= extended commands =================
+ * Composed from the core API. Every command runs under ctx->exec_mu, so a
+ * read-modify-write here is atomic with respect to every other command, and
+ * multi-record changes go through a log transaction (all or nothing on disk). */
+
+#define STR_MAX (64u * 1024u * 1024u)   /* mirrors the core's value size limit */
+
+static uint64_t rng_state;              /* only touched under exec_mu */
+
+static uint64_t rnd64(void) {
+    uint64_t z;
+    if (!rng_state) rng_state = (uint64_t)sdb_now_us() ^ 0x9E3779B97F4A7C15ull;
+    z = (rng_state += 0x9E3779B97F4A7C15ull);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return z ^ (z >> 31);
+}
+static uint64_t rnd_below(uint64_t n) { return n ? rnd64() % n : 0; }
+
+
+static void fmt_double(char *b, size_t n, double v) {
+    int p;
+    for (p = 15; p <= 17; p++) {
+        snprintf(b, n, "%.*g", p, v);
+        if (strtod(b, NULL) == v) return;
+    }
+}
+
+/* The whole argument must be a finite float. */
+static int parse_float(const char *s, size_t n, double *out) {
+    double v;
+    if (!parse_score(s, n, &v) || v - v != 0) return 0;
+    *out = v;
+    return 1;
+}
+
+/* 1 found (*v malloc'd), 0 missing, <0 wrong type/error (already replied). */
+static int fetch_str(call_t *c, const char *k, void **v, size_t *n) {
+    int rc = superdb_get_ex(c->ctx->db, k, v, n);
+    if (rc < 0) err_rc(c, rc);
+    return rc;
+}
+
+static void reply_not_int(call_t *c) { sb_err(c->out, "value is not an integer or out of range"); }
+
+/* ---- strings ---- */
+
+static void h_getrange(call_t *c) {
+    const char *k = karg(c, 1);
+    int64_t a, b, len;
+    void *v = NULL;
+    size_t n = 0;
+    int rc;
+    if (!k) { key_err(c); return; }
+    if (!parse_i64(c, 2, &a) || !parse_i64(c, 3, &b)) { reply_not_int(c); return; }
+    rc = fetch_str(c, k, &v, &n);
+    if (rc < 0) return;
+    len = (int64_t)n;
+    if (a < 0) a += len;
+    if (b < 0) b += len;
+    if (a < 0) a = 0;
+    if (rc == 0 || len == 0 || b < 0 || a >= len || a > b) { sb_bulk(c->out, "", 0); superdb_free(v); return; }
+    if (b >= len) b = len - 1;
+    sb_bulk(c->out, (const char*)v + a, (size_t)(b - a + 1));
+    superdb_free(v);
+}
+
+static void h_setrange(call_t *c) {
+    const char *k = karg(c, 1);
+    int64_t off;
+    void *v = NULL;
+    char *buf;
+    size_t n = 0, vl = c->al[3], nl;
+    int rc;
+    if (!k) { key_err(c); return; }
+    if (!parse_i64(c, 2, &off) || off < 0) { sb_err(c->out, "offset is out of range"); return; }
+    if ((uint64_t)off + vl > STR_MAX) { sb_err(c->out, "string exceeds maximum allowed size"); return; }
+    rc = fetch_str(c, k, &v, &n);
+    if (rc < 0) return;
+    if (rc == 0 && vl == 0) { sb_int(c->out, 0); return; }
+    nl = n > (size_t)off + vl ? n : (size_t)off + vl;
+    buf = (char*)calloc(nl ? nl : 1, 1);
+    if (!buf) { superdb_free(v); sb_err(c->out, "out of memory"); return; }
+    if (n) memcpy(buf, v, n);
+    if (vl) memcpy(buf + off, c->argv[3], vl);
+    superdb_free(v);
+    rc = superdb_set_opts(c->ctx->db, k, buf, nl, 0, SUPERDB_KEEPTTL, NULL, NULL);
+    free(buf);
+    if (rc < 0) err_rc(c, rc); else sb_int(c->out, (int64_t)nl);
+}
+
+static void h_incrbyfloat(call_t *c) {
+    const char *k = karg(c, 1);
+    double by, cur = 0, r;
+    void *v = NULL;
+    size_t n = 0;
+    char b[40];
+    int rc;
+    if (!k) { key_err(c); return; }
+    if (!parse_float(c->argv[2], c->al[2], &by)) { sb_err(c->out, "value is not a valid float"); return; }
+    rc = fetch_str(c, k, &v, &n);
+    if (rc < 0) return;
+    if (rc == 1 && !parse_float((const char*)v, n, &cur)) {
+        superdb_free(v);
+        sb_err(c->out, "value is not a valid float");
+        return;
+    }
+    superdb_free(v);
+    r = cur + by;
+    if (r - r != 0) { sb_err(c->out, "increment would produce NaN or Infinity"); return; }
+    fmt_double(b, sizeof b, r);
+    rc = superdb_set_opts(c->ctx->db, k, b, strlen(b), 0, SUPERDB_KEEPTTL, NULL, NULL);
+    if (rc < 0) err_rc(c, rc); else sb_bulk_str(c->out, b);
+}
+
+/* GETEX key [EX s | PX ms | EXAT s | PXAT ms | PERSIST] */
+static void h_getex(call_t *c) {
+    const char *k = karg(c, 1);
+    void *v = NULL;
+    size_t n = 0;
+    int rc, mode = 0;       /* 0 none, 1 relative ms, 2 absolute ms, 3 persist */
+    int64_t ms = 0, t;
+    if (!k) { key_err(c); return; }
+    if (c->argc > 2) {
+        const char *o = c->argv[2];
+        if (sdb_cmd_eq(o, "PERSIST") && c->argc == 3) mode = 3;
+        else if (c->argc == 4 && (sdb_cmd_eq(o, "EX") || sdb_cmd_eq(o, "PX"))) {
+            if (!parse_ttl(c, 3, sdb_cmd_eq(o, "EX") ? 1000 : 1, &ms)) return;
+            mode = 1;
+        } else if (c->argc == 4 && (sdb_cmd_eq(o, "EXAT") || sdb_cmd_eq(o, "PXAT"))) {
+            if (!parse_i64(c, 3, &t) || t <= 0 || t > TTL_MAX_SEC * 1000) { sb_err(c->out, "invalid expire time"); return; }
+            ms = sdb_cmd_eq(o, "EXAT") ? t * 1000 : t;
+            mode = 2;
+        } else { syntax_err(c); return; }
+    }
+    rc = fetch_str(c, k, &v, &n);
+    if (rc < 0) return;
+    if (rc == 0) { sb_nil(c->out); return; }
+    if (mode == 1) superdb_expire(c->ctx->db, k, ms);
+    else if (mode == 2) superdb_expireat(c->ctx->db, k, ms);
+    else if (mode == 3) superdb_persist(c->ctx->db, k);
+    sb_bulk(c->out, v, n);
+    superdb_free(v);
+}
+
+static const unsigned char popcnt8[16] = {0,1,1,2,1,2,2,3,1,2,2,3,2,3,3,4};
+
+static void h_setbit(call_t *c) {
+    const char *k = karg(c, 1);
+    int64_t off, bit;
+    void *v = NULL;
+    char *buf;
+    size_t n = 0, nl, byte;
+    int rc, old, mask;
+    if (!k) { key_err(c); return; }
+    if (!parse_i64(c, 2, &off) || off < 0 || (uint64_t)(off >> 3) >= STR_MAX) { sb_err(c->out, "bit offset is not an integer or out of range"); return; }
+    if (!parse_i64(c, 3, &bit) || (bit != 0 && bit != 1)) { sb_err(c->out, "bit is not an integer or out of range"); return; }
+    rc = fetch_str(c, k, &v, &n);
+    if (rc < 0) return;
+    byte = (size_t)(off >> 3);
+    nl = n > byte + 1 ? n : byte + 1;
+    buf = (char*)calloc(nl, 1);
+    if (!buf) { superdb_free(v); sb_err(c->out, "out of memory"); return; }
+    if (n) memcpy(buf, v, n);
+    superdb_free(v);
+    mask = 0x80 >> (off & 7);
+    old = (((unsigned char)buf[byte]) & mask) != 0;
+    if (bit) buf[byte] = (char)((unsigned char)buf[byte] | mask);
+    else buf[byte] = (char)((unsigned char)buf[byte] & ~mask);
+    rc = superdb_set_opts(c->ctx->db, k, buf, nl, 0, SUPERDB_KEEPTTL, NULL, NULL);
+    free(buf);
+    if (rc < 0) err_rc(c, rc); else sb_int(c->out, old);
+}
+
+static void h_getbit(call_t *c) {
+    const char *k = karg(c, 1);
+    int64_t off;
+    void *v = NULL;
+    size_t n = 0;
+    int rc, bit = 0;
+    if (!k) { key_err(c); return; }
+    if (!parse_i64(c, 2, &off) || off < 0) { sb_err(c->out, "bit offset is not an integer or out of range"); return; }
+    rc = fetch_str(c, k, &v, &n);
+    if (rc < 0) return;
+    if (rc == 1 && (uint64_t)(off >> 3) < n) bit = (((unsigned char*)v)[off >> 3] & (0x80 >> (off & 7))) != 0;
+    superdb_free(v);
+    sb_int(c->out, bit);
+}
+
+/* BITCOUNT key [start end [BYTE]] */
+static void h_bitcount(call_t *c) {
+    const char *k = karg(c, 1);
+    int64_t a = 0, b = -1, len, i, total = 0;
+    void *v = NULL;
+    size_t n = 0;
+    int rc;
+    if (!k) { key_err(c); return; }
+    if (c->argc == 3 || c->argc > 5 || (c->argc == 5 && !sdb_cmd_eq(c->argv[4], "BYTE"))) { syntax_err(c); return; }
+    if (c->argc >= 4 && (!parse_i64(c, 2, &a) || !parse_i64(c, 3, &b))) { reply_not_int(c); return; }
+    rc = fetch_str(c, k, &v, &n);
+    if (rc < 0) return;
+    len = (int64_t)n;
+    if (a < 0) a += len;
+    if (b < 0) b += len;
+    if (a < 0) a = 0;
+    if (b >= len) b = len - 1;
+    if (rc == 1) for (i = a; i <= b; i++) {
+        unsigned char ch = ((unsigned char*)v)[i];
+        total += popcnt8[ch & 15] + popcnt8[ch >> 4];
+    }
+    superdb_free(v);
+    sb_int(c->out, total);
+}
+
+/* ---- keys ---- */
+
+static void h_expiretime(call_t *c) {
+    const char *k = karg(c, 1);
+    int64_t ttl;
+    if (!k) { key_err(c); return; }
+    ttl = superdb_ttl(c->ctx->db, k);
+    if (ttl < 0) { sb_int(c->out, ttl); return; }
+    ttl += sdb_now_ms();
+    sb_int(c->out, sdb_cmd_eq(c->def->name, "PEXPIRETIME") ? ttl : ttl / 1000);
+}
+
+static void h_randomkey(call_t *c) {
+    superdb_keys_t ks;
+    uint64_t cur = rnd64() & 0xFFFF;
+    int pass;
+    memset(&ks, 0, sizeof ks);
+    for (pass = 0; pass < 2 && ks.count == 0; pass++) {
+        do {
+            cur = superdb_scan(c->ctx->db, cur, NULL, 16, &ks);
+        } while (cur != 0 && cur != UINT64_MAX && ks.count == 0);
+        cur = 0;
+    }
+    if (ks.count) sb_bulk_str(c->out, ks.keys[rnd_below(ks.count)]);
+    else sb_nil(c->out);
+    superdb_free_keys(&ks);
+}
+
+/* Copies any value src -> dst (dst is replaced), carrying the TTL. 1 ok, <0 error. */
+static int copy_value(superdb_t *db, const char *src, const char *dst) {
+    int type = superdb_type(db, src), rc = 0;
+    int64_t ttl = superdb_ttl(db, src);
+    superdb_items_t it;
+    size_t i;
+    superdb_del(db, dst);
+    if (type == SUPERDB_T_STRING) {
+        void *v = NULL; size_t n = 0;
+        rc = superdb_get_ex(db, src, &v, &n);
+        if (rc == 1) rc = superdb_set(db, dst, v, n);
+        superdb_free(v);
+    } else if (type == SUPERDB_T_LIST) {
+        if ((rc = superdb_lrange(db, src, 0, -1, &it)) == 0) {
+            for (i = 0; i < it.count && rc >= 0; i++) rc = (int)superdb_rpush(db, dst, it.items[i], it.lens[i]);
+            superdb_free_items(&it);
+        }
+    } else if (type == SUPERDB_T_HASH) {
+        if ((rc = superdb_hgetall(db, src, &it)) == 0) {
+            for (i = 0; i + 1 < it.count && rc >= 0; i += 2)
+                rc = superdb_hset(db, dst, it.items[i], it.lens[i], it.items[i + 1], it.lens[i + 1]);
+            superdb_free_items(&it);
+        }
+    } else if (type == SUPERDB_T_SET) {
+        if ((rc = superdb_smembers(db, src, &it)) == 0) {
+            for (i = 0; i < it.count && rc >= 0; i++) rc = superdb_sadd(db, dst, it.items[i], it.lens[i]);
+            superdb_free_items(&it);
+        }
+    } else if (type == SUPERDB_T_ZSET) {
+        double *sc = NULL;
+        if ((rc = superdb_zrange(db, src, 0, -1, 0, &it, &sc)) == 0) {
+            for (i = 0; i < it.count && rc >= 0; i++) rc = superdb_zadd(db, dst, sc[i], it.items[i], it.lens[i], 0);
+            superdb_free_items(&it);
+            superdb_free(sc);
+        }
+    }
+    if (rc >= 0 && ttl > 0) superdb_expire(db, dst, ttl);
+    return rc < 0 ? rc : 1;
+}
+
+/* COPY source destination [REPLACE] */
+static void h_copy(call_t *c) {
+    const char *s = karg(c, 1), *d = karg(c, 2);
+    int replace = 0, rc;
+    txn_t t;
+    if (!s || !d) { key_err(c); return; }
+    if (c->argc == 4 && sdb_cmd_eq(c->argv[3], "REPLACE")) replace = 1;
+    else if (c->argc != 3) { syntax_err(c); return; }
+    if (strcmp(s, d) == 0) { sb_err(c->out, "source and destination objects are the same"); return; }
+    if (!superdb_exists(c->ctx->db, s) || (!replace && superdb_exists(c->ctx->db, d))) { sb_int(c->out, 0); return; }
+    txn_open(&t, c->ctx->db);
+    rc = copy_value(c->ctx->db, s, d);
+    txn_close(&t);
+    if (rc < 0) err_rc(c, rc); else sb_int(c->out, 1);
+}
+
+static void h_time(call_t *c) {
+    int64_t ms = sdb_now_ms();
+    char b[24];
+    sb_array(c->out, 2);
+    snprintf(b, sizeof b, "%" PRId64, ms / 1000);
+    sb_bulk_str(c->out, b);
+    snprintf(b, sizeof b, "%" PRId64, (ms % 1000) * 1000);
+    sb_bulk_str(c->out, b);
+}
+
+static void h_select(call_t *c) {
+    int64_t n;
+    if (!parse_i64(c, 1, &n)) { reply_not_int(c); return; }
+    if (n != 0) { sb_err(c->out, "DB index is out of range (SuperDB has a single database)"); return; }
+    sb_ok(c->out);
+}
+
+/* CLIENT SETNAME|GETNAME|ID|SETINFO ... : enough for stock client libraries. */
+static void h_client(call_t *c) {
+    const char *sub = c->argv[1];
+    if (sdb_cmd_eq(sub, "SETNAME") && c->argc == 3) {
+        size_t i;
+        if (c->al[2] >= sizeof c->s->name) { sb_err(c->out, "client name too long"); return; }
+        for (i = 0; i < c->al[2]; i++)
+            if ((unsigned char)c->argv[2][i] <= ' ' || (unsigned char)c->argv[2][i] > '~') {
+                sb_err(c->out, "client names cannot contain spaces, newlines or special characters");
+                return;
+            }
+        memcpy(c->s->name, c->argv[2], c->al[2] + 1);
+        sb_ok(c->out);
+    } else if (sdb_cmd_eq(sub, "GETNAME") && c->argc == 2) {
+        if (c->s->name[0]) sb_bulk_str(c->out, c->s->name); else sb_nil(c->out);
+    } else if (sdb_cmd_eq(sub, "ID") && c->argc == 2) {
+        sb_int(c->out, (int64_t)c->s->id);
+    } else if (sdb_cmd_eq(sub, "SETINFO") && c->argc == 4) {
+        sb_ok(c->out);
+    } else {
+        sb_err(c->out, "unknown subcommand or wrong number of arguments for 'client'");
+    }
+}
+
+/* ---- lists ---- */
+
+/* Rewrites list k as items it[0..n) in one transaction, keeping its TTL. */
+static int list_replace(call_t *c, const char *k, const superdb_items_t *it) {
+    superdb_t *db = c->ctx->db;
+    int64_t ttl = superdb_ttl(db, k);
+    size_t i;
+    int rc = 0;
+    txn_t t;
+    txn_open(&t, db);
+    superdb_del(db, k);
+    for (i = 0; i < it->count && rc >= 0; i++) rc = (int)superdb_rpush(db, k, it->items[i], it->lens[i]);
+    if (rc >= 0 && it->count && ttl > 0) superdb_expire(db, k, ttl);
+    txn_close(&t);
+    return rc < 0 ? rc : 0;
+}
+
+/* Loads the whole list. Replies and returns -1 if k is not a usable list. */
+static int list_load(call_t *c, const char *k, superdb_items_t *it, int must_exist) {
+    int rc = superdb_lrange(c->ctx->db, k, 0, -1, it);
+    if (rc < 0) { err_rc(c, rc); return -1; }
+    if (must_exist && it->count == 0 && superdb_type(c->ctx->db, k) == SUPERDB_T_NONE) {
+        superdb_free_items(it);
+        sb_err(c->out, "no such key");
+        return -1;
+    }
+    return 0;
+}
+
+static void h_lset(call_t *c) {
+    const char *k = karg(c, 1);
+    int64_t idx;
+    superdb_items_t it;
+    int rc;
+    if (!k) { key_err(c); return; }
+    if (!parse_i64(c, 2, &idx)) { reply_not_int(c); return; }
+    if (list_load(c, k, &it, 1) != 0) return;
+    if (idx < 0) idx += (int64_t)it.count;
+    if (idx < 0 || (size_t)idx >= it.count) { superdb_free_items(&it); sb_err(c->out, "index out of range"); return; }
+    {
+        void *nv = malloc(c->al[3] ? c->al[3] : 1);
+        if (!nv) { superdb_free_items(&it); sb_err(c->out, "out of memory"); return; }
+        memcpy(nv, c->argv[3], c->al[3]);
+        free(it.items[idx]);
+        it.items[idx] = nv;
+        it.lens[idx] = c->al[3];
+    }
+    rc = list_replace(c, k, &it);
+    superdb_free_items(&it);
+    if (rc < 0) err_rc(c, rc); else sb_ok(c->out);
+}
+
+static void h_ltrim(call_t *c) {
+    const char *k = karg(c, 1);
+    int64_t a, b;
+    superdb_items_t it;
+    int rc;
+    int64_t len;
+    if (!k) { key_err(c); return; }
+    if (!parse_i64(c, 2, &a) || !parse_i64(c, 3, &b)) { reply_not_int(c); return; }
+    len = superdb_llen(c->ctx->db, k);
+    if (len < 0) { err_rc(c, (int)len); return; }
+    if (len == 0) { sb_ok(c->out); return; }
+    rc = superdb_lrange(c->ctx->db, k, a, b, &it);
+    if (rc < 0) { err_rc(c, rc); return; }
+    if ((int64_t)it.count == len) { superdb_free_items(&it); sb_ok(c->out); return; }
+    rc = list_replace(c, k, &it);
+    superdb_free_items(&it);
+    if (rc < 0) err_rc(c, rc); else sb_ok(c->out);
+}
+
+static int item_eq(const superdb_items_t *it, size_t i, const void *p, size_t n) {
+    return it->lens[i] == n && (n == 0 || memcmp(it->items[i], p, n) == 0);
+}
+
+/* LREM key count element */
+static void h_lrem(call_t *c) {
+    const char *k = karg(c, 1);
+    int64_t count, removed = 0, i;
+    superdb_items_t it, keep;
+    size_t kept = 0;
+    char *gone;
+    int rc = 0;
+    if (!k) { key_err(c); return; }
+    if (!parse_i64(c, 2, &count)) { reply_not_int(c); return; }
+    if (list_load(c, k, &it, 0) != 0) return;
+    gone = (char*)calloc(it.count ? it.count : 1, 1);
+    if (!gone) { superdb_free_items(&it); sb_err(c->out, "out of memory"); return; }
+    if (count >= 0) {
+        for (i = 0; i < (int64_t)it.count && (count == 0 || removed < count); i++)
+            if (item_eq(&it, (size_t)i, c->argv[3], c->al[3])) { gone[i] = 1; removed++; }
+    } else {
+        for (i = (int64_t)it.count - 1; i >= 0 && removed < -count; i--)
+            if (item_eq(&it, (size_t)i, c->argv[3], c->al[3])) { gone[i] = 1; removed++; }
+    }
+    if (removed) {
+        keep.items = (void**)malloc(it.count * sizeof(void*));
+        keep.lens = (size_t*)malloc(it.count * sizeof(size_t));
+        if (!keep.items || !keep.lens) { free(keep.items); free(keep.lens); free(gone); superdb_free_items(&it); sb_err(c->out, "out of memory"); return; }
+        for (i = 0; i < (int64_t)it.count; i++)
+            if (!gone[i]) { keep.items[kept] = it.items[i]; keep.lens[kept++] = it.lens[i]; }
+        keep.count = kept;
+        rc = list_replace(c, k, &keep);
+        free(keep.items); free(keep.lens);
+    }
+    free(gone);
+    superdb_free_items(&it);
+    if (rc < 0) err_rc(c, rc); else sb_int(c->out, removed);
+}
+
+/* LINSERT key BEFORE|AFTER pivot element */
+static void h_linsert(call_t *c) {
+    const char *k = karg(c, 1);
+    superdb_items_t it, out;
+    size_t i, p = 0, j;
+    int before, found = 0, rc;
+    if (!k) { key_err(c); return; }
+    if (sdb_cmd_eq(c->argv[2], "BEFORE")) before = 1;
+    else if (sdb_cmd_eq(c->argv[2], "AFTER")) before = 0;
+    else { syntax_err(c); return; }
+    if (list_load(c, k, &it, 0) != 0) return;
+    if (it.count == 0) { superdb_free_items(&it); sb_int(c->out, 0); return; }
+    for (i = 0; i < it.count && !found; i++)
+        if (item_eq(&it, i, c->argv[3], c->al[3])) { found = 1; p = i; }
+    if (!found) { superdb_free_items(&it); sb_int(c->out, -1); return; }
+    out.count = it.count + 1;
+    out.items = (void**)malloc(out.count * sizeof(void*));
+    out.lens = (size_t*)malloc(out.count * sizeof(size_t));
+    if (!out.items || !out.lens) { free(out.items); free(out.lens); superdb_free_items(&it); sb_err(c->out, "out of memory"); return; }
+    {
+        void *nv = malloc(c->al[4] ? c->al[4] : 1);
+        if (!nv) { free(out.items); free(out.lens); superdb_free_items(&it); sb_err(c->out, "out of memory"); return; }
+        memcpy(nv, c->argv[4], c->al[4]);
+        for (i = 0, j = 0; i < it.count; i++) {
+            if (i == p && before) { out.items[j] = nv; out.lens[j++] = c->al[4]; }
+            out.items[j] = it.items[i]; out.lens[j++] = it.lens[i];
+            if (i == p && !before) { out.items[j] = nv; out.lens[j++] = c->al[4]; }
+        }
+        rc = list_replace(c, k, &out);
+        free(nv);
+    }
+    free(out.items); free(out.lens);
+    superdb_free_items(&it);
+    if (rc < 0) err_rc(c, rc); else sb_int(c->out, (int64_t)out.count);
+}
+
+static void h_pushx(call_t *c) {
+    const char *k = karg(c, 1);
+    int t;
+    if (!k) { key_err(c); return; }
+    t = superdb_type(c->ctx->db, k);
+    if (t == SUPERDB_T_NONE) { sb_int(c->out, 0); return; }
+    if (t != SUPERDB_T_LIST) { err_rc(c, SUPERDB_WRONGTYPE); return; }
+    if (sdb_cmd_eq(c->def->name, "LPUSHX")) h_lpush(c); else h_rpush(c);
+}
+
+/* Moves one element between lists. from_left/to_left pick the ends. */
+static void list_move(call_t *c, const char *s, const char *d, int from_left, int to_left) {
+    superdb_t *db = c->ctx->db;
+    void *v = NULL;
+    size_t n = 0;
+    int rc, st = superdb_type(db, s), dt = superdb_type(db, d);
+    txn_t t;
+    if ((st != SUPERDB_T_NONE && st != SUPERDB_T_LIST) || (dt != SUPERDB_T_NONE && dt != SUPERDB_T_LIST)) {
+        err_rc(c, SUPERDB_WRONGTYPE); return;
+    }
+    txn_open(&t, db);
+    rc = from_left ? superdb_lpop(db, s, &v, &n) : superdb_rpop(db, s, &v, &n);
+    if (rc == 1) {
+        int64_t r = to_left ? superdb_lpush(db, d, v, n) : superdb_rpush(db, d, v, n);
+        if (r < 0) rc = (int)r;
+    }
+    txn_close(&t);
+    if (rc == 1) sb_bulk(c->out, v, n);
+    else if (rc == 0) sb_nil(c->out);
+    else err_rc(c, rc);
+    superdb_free(v);
+}
+
+static void h_rpoplpush(call_t *c) {
+    const char *s = karg(c, 1), *d = karg(c, 2);
+    if (!s || !d) { key_err(c); return; }
+    list_move(c, s, d, 0, 1);
+}
+
+/* LMOVE source destination LEFT|RIGHT LEFT|RIGHT */
+static void h_lmove(call_t *c) {
+    const char *s = karg(c, 1), *d = karg(c, 2);
+    int fl, tl;
+    if (!s || !d) { key_err(c); return; }
+    if (sdb_cmd_eq(c->argv[3], "LEFT")) fl = 1; else if (sdb_cmd_eq(c->argv[3], "RIGHT")) fl = 0; else { syntax_err(c); return; }
+    if (sdb_cmd_eq(c->argv[4], "LEFT")) tl = 1; else if (sdb_cmd_eq(c->argv[4], "RIGHT")) tl = 0; else { syntax_err(c); return; }
+    list_move(c, s, d, fl, tl);
+}
+
+/* ---- hashes ---- */
+
+static void h_hsetnx(call_t *c) {
+    const char *k = karg(c, 1);
+    void *cur = NULL;
+    size_t cn = 0;
+    int rc;
+    if (!k) { key_err(c); return; }
+    rc = superdb_hget(c->ctx->db, k, c->argv[2], c->al[2], &cur, &cn);
+    if (rc < 0) { err_rc(c, rc); return; }
+    superdb_free(cur);
+    if (rc == 1) { sb_int(c->out, 0); return; }
+    rc = superdb_hset(c->ctx->db, k, c->argv[2], c->al[2], c->argv[3], c->al[3]);
+    if (rc < 0) err_rc(c, rc); else sb_int(c->out, 1);
+}
+
+static void h_hmset(call_t *c) {
+    const char *k = karg(c, 1);
+    int i;
+    txn_t t;
+    if (!k) { key_err(c); return; }
+    if ((c->argc - 2) % 2) { sb_err(c->out, "wrong number of arguments for 'hmset' command"); return; }
+    txn_open(&t, c->ctx->db);
+    for (i = 2; i < c->argc; i += 2) {
+        int r = superdb_hset(c->ctx->db, k, c->argv[i], c->al[i], c->argv[i + 1], c->al[i + 1]);
+        if (r < 0) { txn_close(&t); err_rc(c, r); return; }
+    }
+    txn_close(&t);
+    sb_ok(c->out);
+}
+
+static void h_hstrlen(call_t *c) {
+    const char *k = karg(c, 1);
+    void *v = NULL;
+    size_t n = 0;
+    int rc;
+    if (!k) { key_err(c); return; }
+    rc = superdb_hget(c->ctx->db, k, c->argv[2], c->al[2], &v, &n);
+    if (rc < 0) { err_rc(c, rc); return; }
+    superdb_free(v);
+    sb_int(c->out, rc == 1 ? (int64_t)n : 0);
+}
+
+static void h_hincrbyfloat(call_t *c) {
+    const char *k = karg(c, 1);
+    double by, cur = 0, r;
+    void *v = NULL;
+    size_t n = 0;
+    char b[40];
+    int rc;
+    if (!k) { key_err(c); return; }
+    if (!parse_float(c->argv[3], c->al[3], &by)) { sb_err(c->out, "value is not a valid float"); return; }
+    rc = superdb_hget(c->ctx->db, k, c->argv[2], c->al[2], &v, &n);
+    if (rc < 0) { err_rc(c, rc); return; }
+    if (rc == 1 && !parse_float((const char*)v, n, &cur)) {
+        superdb_free(v);
+        sb_err(c->out, "hash value is not a float");
+        return;
+    }
+    superdb_free(v);
+    r = cur + by;
+    if (r - r != 0) { sb_err(c->out, "increment would produce NaN or Infinity"); return; }
+    fmt_double(b, sizeof b, r);
+    rc = superdb_hset(c->ctx->db, k, c->argv[2], c->al[2], b, strlen(b));
+    if (rc < 0) err_rc(c, rc); else sb_bulk_str(c->out, b);
+}
+
+/* ---- sets ---- */
+
+/* Picks up to want distinct entries of refs (partial Fisher-Yates, in place). */
+static size_t sample_refs(ref_t *r, size_t n, size_t want) {
+    size_t i;
+    if (want > n) want = n;
+    for (i = 0; i < want; i++) {
+        size_t j = i + (size_t)rnd_below(n - i);
+        ref_t tmp = r[i]; r[i] = r[j]; r[j] = tmp;
+    }
+    return want;
+}
+
+static ref_t *refs_of(const superdb_items_t *it) {
+    ref_t *r = (ref_t*)malloc((it->count ? it->count : 1) * sizeof *r);
+    size_t i;
+    if (!r) return NULL;
+    for (i = 0; i < it->count; i++) { r[i].p = it->items[i]; r[i].n = it->lens[i]; }
+    return r;
+}
+
+/* SPOP key [count] */
+static void h_spop(call_t *c) {
+    const char *k = karg(c, 1);
+    superdb_items_t it;
+    ref_t *r;
+    int64_t want = 1;
+    size_t n, i;
+    int rc;
+    txn_t t;
+    if (!k) { key_err(c); return; }
+    if (c->argc == 3 && (!parse_i64(c, 2, &want) || want < 0)) { sb_err(c->out, "value is out of range, must be positive"); return; }
+    rc = superdb_smembers(c->ctx->db, k, &it);
+    if (rc < 0) { err_rc(c, rc); return; }
+    r = refs_of(&it);
+    if (!r) { superdb_free_items(&it); sb_err(c->out, "out of memory"); return; }
+    n = sample_refs(r, it.count, (size_t)want);
+    txn_open(&t, c->ctx->db);
+    for (i = 0; i < n; i++) superdb_srem(c->ctx->db, k, r[i].p, r[i].n);
+    txn_close(&t);
+    if (c->argc == 3) {
+        sb_array(c->out, n);
+        for (i = 0; i < n; i++) sb_bulk(c->out, r[i].p, r[i].n);
+    } else if (n) sb_bulk(c->out, r[0].p, r[0].n);
+    else sb_nil(c->out);
+    free(r);
+    superdb_free_items(&it);
+}
+
+/* SRANDMEMBER key [count]: count < 0 may repeat members. */
+static void h_srandmember(call_t *c) {
+    const char *k = karg(c, 1);
+    superdb_items_t it;
+    ref_t *r;
+    int64_t want = 1;
+    size_t n, i;
+    int rc;
+    if (!k) { key_err(c); return; }
+    if (c->argc == 3 && !parse_i64(c, 2, &want)) { reply_not_int(c); return; }
+    rc = superdb_smembers(c->ctx->db, k, &it);
+    if (rc < 0) { err_rc(c, rc); return; }
+    r = refs_of(&it);
+    if (!r) { superdb_free_items(&it); sb_err(c->out, "out of memory"); return; }
+    if (c->argc == 2) {
+        if (it.count) { ref_t *p = &r[rnd_below(it.count)]; sb_bulk(c->out, p->p, p->n); }
+        else sb_nil(c->out);
+    } else if (want >= 0) {
+        n = sample_refs(r, it.count, (size_t)want);
+        sb_array(c->out, n);
+        for (i = 0; i < n; i++) sb_bulk(c->out, r[i].p, r[i].n);
+    } else if (it.count) {
+        n = (size_t)(-want);
+        sb_array(c->out, n);
+        for (i = 0; i < n; i++) { ref_t *p = &r[rnd_below(it.count)]; sb_bulk(c->out, p->p, p->n); }
+    } else sb_array(c->out, 0);
+    free(r);
+    superdb_free_items(&it);
+}
+
+static void h_smove(call_t *c) {
+    const char *s = karg(c, 1), *d = karg(c, 2);
+    int st, dt, rc;
+    txn_t t;
+    if (!s || !d) { key_err(c); return; }
+    st = superdb_type(c->ctx->db, s); dt = superdb_type(c->ctx->db, d);
+    if ((st != SUPERDB_T_NONE && st != SUPERDB_T_SET) || (dt != SUPERDB_T_NONE && dt != SUPERDB_T_SET)) {
+        err_rc(c, SUPERDB_WRONGTYPE); return;
+    }
+    if (superdb_sismember(c->ctx->db, s, c->argv[3], c->al[3]) != 1) { sb_int(c->out, 0); return; }
+    if (strcmp(s, d) == 0) { sb_int(c->out, 1); return; }
+    txn_open(&t, c->ctx->db);
+    rc = superdb_srem(c->ctx->db, s, c->argv[3], c->al[3]);
+    if (rc >= 0) rc = superdb_sadd(c->ctx->db, d, c->argv[3], c->al[3]);
+    txn_close(&t);
+    if (rc < 0) err_rc(c, rc); else sb_int(c->out, 1);
+}
+
+/* SINTERSTORE / SUNIONSTORE / SDIFFSTORE destination key [key ...] */
+static void h_setstore(call_t *c) {
+    const char *d = karg(c, 1);
+    setres_t r;
+    size_t i;
+    int kind = sdb_cmd_eq(c->def->name, "SINTERSTORE") ? 0 : sdb_cmd_eq(c->def->name, "SUNIONSTORE") ? 1 : 2;
+    int rc = 0;
+    txn_t t;
+    if (!d) { key_err(c); return; }
+    if (!set_keys_ok(c, 2)) return;
+    if (set_eval(c, kind, 2, &r) != 0) { sb_err(c->out, "out of memory"); return; }
+    txn_open(&t, c->ctx->db);
+    superdb_del(c->ctx->db, d);
+    for (i = 0; i < r.n && rc >= 0; i++) rc = superdb_sadd(c->ctx->db, d, r.v[i].p, r.v[i].n);
+    txn_close(&t);
+    if (rc < 0) err_rc(c, rc); else sb_int(c->out, (int64_t)r.n);
+    setres_free(&r);
+}
+
+/* SSCAN / HSCAN / ZSCAN key cursor [MATCH pattern] [COUNT n]
+ * SuperDB returns the whole (filtered) collection with cursor 0, which every
+ * client treats as a completed scan. */
+static void h_collscan(call_t *c) {
+    const char *k = karg(c, 1);
+    const char *pat = NULL;
+    size_t plen = 0, i, step = 1, shown = 0;
+    superdb_items_t it;
+    double *sc = NULL;
+    uint64_t cur;
+    int rc, ty;
+    char b[40];
+    if (!k) { key_err(c); return; }
+    if (!parse_u64(c, 2, &cur)) { sb_err(c->out, "invalid cursor"); return; }
+    for (i = 3; i < (size_t)c->argc; i += 2) {
+        if (i + 1 >= (size_t)c->argc) { syntax_err(c); return; }
+        if (sdb_cmd_eq(c->argv[i], "MATCH")) { pat = c->argv[i + 1]; plen = c->al[i + 1]; }
+        else if (sdb_cmd_eq(c->argv[i], "COUNT")) { int64_t n; if (!parse_i64(c, (int)i + 1, &n) || n < 1) { reply_not_int(c); return; } }
+        else { syntax_err(c); return; }
+    }
+    ty = sdb_cmd_eq(c->def->name, "SSCAN") ? SUPERDB_T_SET : sdb_cmd_eq(c->def->name, "HSCAN") ? SUPERDB_T_HASH : SUPERDB_T_ZSET;
+    if (cur != 0) { sb_array(c->out, 2); sb_bulk_str(c->out, "0"); sb_array(c->out, 0); return; }
+    memset(&it, 0, sizeof it);
+    if (ty == SUPERDB_T_SET) rc = superdb_smembers(c->ctx->db, k, &it);
+    else if (ty == SUPERDB_T_HASH) { rc = superdb_hgetall(c->ctx->db, k, &it); step = 2; }
+    else { rc = superdb_zrange(c->ctx->db, k, 0, -1, 0, &it, &sc); step = 1; }
+    if (rc < 0) { err_rc(c, rc); return; }
+    for (i = 0; i < it.count; i += (ty == SUPERDB_T_HASH ? 2 : 1))
+        if (!pat || sdb_glob_match(pat, plen, it.items[i], it.lens[i])) shown++;
+    sb_array(c->out, 2);
+    sb_bulk_str(c->out, "0");
+    sb_array(c->out, shown * (ty == SUPERDB_T_SET ? 1 : 2));
+    for (i = 0; i < it.count; i += step) {
+        if (pat && !sdb_glob_match(pat, plen, it.items[i], it.lens[i])) continue;
+        sb_bulk(c->out, it.items[i], it.lens[i]);
+        if (ty == SUPERDB_T_HASH) sb_bulk(c->out, it.items[i + 1], it.lens[i + 1]);
+        else if (ty == SUPERDB_T_ZSET) { fmt_double(b, sizeof b, sc[i]); sb_bulk_str(c->out, b); }
+    }
+    superdb_free_items(&it);
+    superdb_free(sc);
+}
+
+/* ---- sorted sets ---- */
+
+static void zrem_all(call_t *c, const char *k, superdb_items_t *it, int64_t *removed) {
+    size_t i;
+    txn_t t;
+    txn_open(&t, c->ctx->db);
+    for (i = 0; i < it->count; i++) *removed += superdb_zrem(c->ctx->db, k, it->items[i], it->lens[i]) == 1;
+    txn_close(&t);
+}
+
+static void h_zremrangebyrank(call_t *c) {
+    const char *k = karg(c, 1);
+    int64_t a, b, removed = 0;
+    superdb_items_t it;
+    int rc;
+    if (!k) { key_err(c); return; }
+    if (!parse_i64(c, 2, &a) || !parse_i64(c, 3, &b)) { reply_not_int(c); return; }
+    rc = superdb_zrange(c->ctx->db, k, a, b, 0, &it, NULL);
+    if (rc < 0) { err_rc(c, rc); return; }
+    zrem_all(c, k, &it, &removed);
+    superdb_free_items(&it);
+    sb_int(c->out, removed);
+}
+
+static void h_zremrangebyscore(call_t *c) {
+    const char *k = karg(c, 1);
+    double lo, hi;
+    int loe, hie, rc;
+    int64_t removed = 0;
+    superdb_items_t it;
+    if (!k) { key_err(c); return; }
+    if (!parse_bound(c, 2, &lo, &loe) || !parse_bound(c, 3, &hi, &hie)) { sb_err(c->out, "min or max is not a float"); return; }
+    rc = superdb_zrangebyscore(c->ctx->db, k, lo, loe, hi, hie, 0, 0, -1, &it, NULL);
+    if (rc < 0) { err_rc(c, rc); return; }
+    zrem_all(c, k, &it, &removed);
+    superdb_free_items(&it);
+    sb_int(c->out, removed);
+}
+
+static void h_zmscore(call_t *c) {
+    const char *k = karg(c, 1);
+    int i, rc;
+    double s;
+    if (!k) { key_err(c); return; }
+    rc = superdb_type(c->ctx->db, k);
+    if (rc != SUPERDB_T_NONE && rc != SUPERDB_T_ZSET) { err_rc(c, SUPERDB_WRONGTYPE); return; }
+    sb_array(c->out, (size_t)(c->argc - 2));
+    for (i = 2; i < c->argc; i++) {
+        rc = superdb_zscore(c->ctx->db, k, c->argv[i], c->al[i], &s);
+        if (rc == 1) reply_score(c->out, s); else sb_nil(c->out);
+    }
+}
+
+typedef struct { const void *m; size_t ml; double s; } zent_t;
+
+static int zent_cmp(const void *a, const void *b) {
+    const zent_t *x = (const zent_t*)a, *y = (const zent_t*)b;
+    int r = memcmp(x->m, y->m, x->ml < y->ml ? x->ml : y->ml);
+    if (r) return r;
+    return x->ml == y->ml ? 0 : x->ml < y->ml ? -1 : 1;
+}
+
+/* ZUNIONSTORE|ZINTERSTORE destination numkeys key [key ...]
+ *   [WEIGHTS w [w ...]] [AGGREGATE SUM|MIN|MAX] */
+static void h_zstore(call_t *c) {
+    const char *d = karg(c, 1);
+    int inter = sdb_cmd_eq(c->def->name, "ZINTERSTORE");
+    int64_t nk;
+    int i, aggr = 0, pos, rc = 0;
+    double *w = NULL;
+    superdb_items_t *its = NULL;
+    double **scs = NULL;
+    zent_t *ents = NULL;
+    size_t total = 0, n = 0, g, j, nout = 0;
+    txn_t t;
+    if (!d) { key_err(c); return; }
+    if (!parse_i64(c, 2, &nk) || nk < 1 || nk > c->argc - 3) { sb_err(c->out, "at least 1 input key is needed, and numkeys must match the keys given"); return; }
+    for (i = 3; i < 3 + (int)nk; i++) if (!karg(c, i)) { key_err(c); return; }
+    w = (double*)malloc((size_t)nk * sizeof *w);
+    its = (superdb_items_t*)calloc((size_t)nk, sizeof *its);
+    scs = (double**)calloc((size_t)nk, sizeof *scs);
+    if (!w || !its || !scs) { sb_err(c->out, "out of memory"); goto done; }
+    for (i = 0; i < nk; i++) w[i] = 1.0;
+    for (pos = 3 + (int)nk; pos < c->argc;) {
+        if (sdb_cmd_eq(c->argv[pos], "WEIGHTS") && pos + (int)nk <= c->argc - 1) {
+            for (i = 0; i < nk; i++)
+                if (!parse_float(c->argv[pos + 1 + i], c->al[pos + 1 + i], &w[i])) { sb_err(c->out, "weight value is not a float"); goto done; }
+            pos += 1 + (int)nk;
+        } else if (sdb_cmd_eq(c->argv[pos], "AGGREGATE") && pos + 1 < c->argc) {
+            if (sdb_cmd_eq(c->argv[pos + 1], "SUM")) aggr = 0;
+            else if (sdb_cmd_eq(c->argv[pos + 1], "MIN")) aggr = 1;
+            else if (sdb_cmd_eq(c->argv[pos + 1], "MAX")) aggr = 2;
+            else { syntax_err(c); goto done; }
+            pos += 2;
+        } else { syntax_err(c); goto done; }
+    }
+    for (i = 0; i < nk; i++) {
+        rc = superdb_zrange(c->ctx->db, c->argv[3 + i], 0, -1, 0, &its[i], &scs[i]);
+        if (rc < 0) { err_rc(c, rc); goto done; }
+        total += its[i].count;
+    }
+    ents = (zent_t*)malloc((total ? total : 1) * sizeof *ents);
+    if (!ents) { sb_err(c->out, "out of memory"); goto done; }
+    for (i = 0; i < nk; i++)
+        for (j = 0; j < its[i].count; j++, n++) {
+            double s = scs[i][j] * w[i];
+            if (s != s) s = 0;                      /* inf * 0 */
+            ents[n].m = its[i].items[j]; ents[n].ml = its[i].lens[j]; ents[n].s = s;
+        }
+    qsort(ents, n, sizeof *ents, zent_cmp);
+    /* fold equal members in place; ents[0..nout) become the result */
+    for (g = 0; g < n;) {
+        size_t e = g + 1;
+        double acc = ents[g].s;
+        while (e < n && zent_cmp(&ents[g], &ents[e]) == 0) {
+            if (aggr == 0) { acc += ents[e].s; if (acc != acc) acc = 0; }
+            else if (aggr == 1) { if (ents[e].s < acc) acc = ents[e].s; }
+            else if (ents[e].s > acc) acc = ents[e].s;
+            e++;
+        }
+        if (!inter || (int64_t)(e - g) == nk) { ents[nout] = ents[g]; ents[nout].s = acc; nout++; }
+        g = e;
+    }
+    txn_open(&t, c->ctx->db);
+    superdb_del(c->ctx->db, d);
+    for (j = 0; j < nout && rc >= 0; j++) rc = superdb_zadd(c->ctx->db, d, ents[j].s, ents[j].m, ents[j].ml, 0);
+    txn_close(&t);
+    if (rc < 0) err_rc(c, rc); else sb_int(c->out, (int64_t)nout);
+done:
+    for (i = 0; its && i < nk; i++) { superdb_free_items(&its[i]); if (scs) superdb_free(scs[i]); }
+    free(ents); free(w); free(its); free(scs);
+}
+
 /* ---------------- transactions ---------------- */
 
 static void h_multi(call_t *c) {
@@ -1364,8 +2302,8 @@ static const cmd_def_t cmd_tab[] = {
     {"DECRBY",      h_incr,        3, 3,  1, 0, 0},
     {"LPUSH",       h_lpush,       3, -1, 1, 0, 0},
     {"RPUSH",       h_rpush,       3, -1, 1, 0, 0},
-    {"LPOP",        h_lpop,        2, 2,  1, 0, 0},
-    {"RPOP",        h_rpop,        2, 2,  1, 0, 0},
+    {"LPOP",        h_lpop,        2, 3,  1, 0, 0},
+    {"RPOP",        h_rpop,        2, 3,  1, 0, 0},
     {"LLEN",        h_llen,        2, 2,  0, 0, 0},
     {"LRANGE",      h_lrange,      4, 4,  0, 0, 0},
     {"LINDEX",      h_lindex,      3, 3,  0, 0, 0},
@@ -1413,6 +2351,48 @@ static const cmd_def_t cmd_tab[] = {
     {"MULTI",       h_multi,       1, 1,  0, 0, 1},
     {"EXEC",        h_exec,        1, 1,  0, 0, 1},
     {"DISCARD",     h_discard,     1, 1,  0, 0, 1},
+    {"GETRANGE",    h_getrange,    4, 4,  0, 0, 0},
+    {"SUBSTR",      h_getrange,    4, 4,  0, 0, 0},
+    {"SETRANGE",    h_setrange,    4, 4,  1, 0, 0},
+    {"INCRBYFLOAT", h_incrbyfloat, 3, 3,  1, 0, 0},
+    {"GETEX",       h_getex,       2, 4,  1, 0, 0},
+    {"SETBIT",      h_setbit,      4, 4,  1, 0, 0},
+    {"GETBIT",      h_getbit,      3, 3,  0, 0, 0},
+    {"BITCOUNT",    h_bitcount,    2, 5,  0, 0, 0},
+    {"EXPIRETIME",  h_expiretime,  2, 2,  0, 0, 0},
+    {"PEXPIRETIME", h_expiretime,  2, 2,  0, 0, 0},
+    {"RANDOMKEY",   h_randomkey,   1, 1,  0, 0, 0},
+    {"COPY",        h_copy,        3, 4,  1, 0, 0},
+    {"TOUCH",       h_exists,      2, -1, 0, 0, 0},
+    {"TIME",        h_time,        1, 1,  0, 0, 0},
+    {"SELECT",      h_select,      2, 2,  0, 0, 0},
+    {"CLIENT",      h_client,      2, -1, 0, 0, 0},
+    {"LSET",        h_lset,        4, 4,  1, 0, 0},
+    {"LTRIM",       h_ltrim,       4, 4,  1, 0, 0},
+    {"LREM",        h_lrem,        4, 4,  1, 0, 0},
+    {"LINSERT",     h_linsert,     5, 5,  1, 0, 0},
+    {"LPUSHX",      h_pushx,       3, -1, 1, 0, 0},
+    {"RPUSHX",      h_pushx,       3, -1, 1, 0, 0},
+    {"RPOPLPUSH",   h_rpoplpush,   3, 3,  1, 0, 0},
+    {"LMOVE",       h_lmove,       5, 5,  1, 0, 0},
+    {"HSETNX",      h_hsetnx,      4, 4,  1, 0, 0},
+    {"HMSET",       h_hmset,       4, -1, 1, 0, 0},
+    {"HSTRLEN",     h_hstrlen,     3, 3,  0, 0, 0},
+    {"HINCRBYFLOAT",h_hincrbyfloat,4, 4,  1, 0, 0},
+    {"SPOP",        h_spop,        2, 3,  1, 0, 0},
+    {"SRANDMEMBER", h_srandmember, 2, 3,  0, 0, 0},
+    {"SMOVE",       h_smove,       4, 4,  1, 0, 0},
+    {"SINTERSTORE", h_setstore,    3, -1, 1, 0, 0},
+    {"SUNIONSTORE", h_setstore,    3, -1, 1, 0, 0},
+    {"SDIFFSTORE",  h_setstore,    3, -1, 1, 0, 0},
+    {"SSCAN",       h_collscan,    3, -1, 0, 0, 0},
+    {"HSCAN",       h_collscan,    3, -1, 0, 0, 0},
+    {"ZSCAN",       h_collscan,    3, -1, 0, 0, 0},
+    {"ZREMRANGEBYRANK",  h_zremrangebyrank,  4, 4, 1, 0, 0},
+    {"ZREMRANGEBYSCORE", h_zremrangebyscore, 4, 4, 1, 0, 0},
+    {"ZMSCORE",     h_zmscore,     3, -1, 0, 0, 0},
+    {"ZUNIONSTORE", h_zstore,      4, -1, 1, 0, 0},
+    {"ZINTERSTORE", h_zstore,      4, -1, 1, 0, 0},
     {"COMMAND",     h_command,     1, -1, 0, 0, 0},
     {"HELP",        h_command,     1, -1, 0, 0, 0}
 };
@@ -1422,10 +2402,42 @@ static const cmd_def_t *cmd_table(size_t *n) {
     return cmd_tab;
 }
 
-static const cmd_def_t *cmd_lookup(const char *name) {
+/* Open-addressing name -> command index table (case-insensitive FNV-1a).
+ * Built once by sdb_ctx_new, before any connection thread exists, then only read. */
+#define CMD_HASH_SIZE 512   /* power of two, > 2x the number of commands */
+static unsigned short cmd_hash[CMD_HASH_SIZE];   /* index + 1, 0 = empty */
+static int cmd_hash_ready;
+
+static unsigned cmd_hash_of(const char *s) {
+    unsigned h = 2166136261u;
+    for (; *s; s++) {
+        unsigned char ch = (unsigned char)*s;
+        if (ch >= 'A' && ch <= 'Z') ch += 32;
+        h = (h ^ ch) * 16777619u;
+    }
+    return h;
+}
+
+static void cmd_hash_build(void) {
     size_t i, n = sizeof cmd_tab / sizeof cmd_tab[0];
-    for (i = 0; i < n; i++)
-        if (sdb_cmd_eq(name, cmd_tab[i].name)) return &cmd_tab[i];
+    if (cmd_hash_ready) return;
+    for (i = 0; i < n; i++) {
+        unsigned h = cmd_hash_of(cmd_tab[i].name) & (CMD_HASH_SIZE - 1);
+        while (cmd_hash[h]) h = (h + 1) & (CMD_HASH_SIZE - 1);
+        cmd_hash[h] = (unsigned short)(i + 1);
+    }
+    cmd_hash_ready = 1;
+}
+
+static const cmd_def_t *cmd_lookup(const char *name) {
+    unsigned h;
+    if (!cmd_hash_ready) cmd_hash_build();
+    h = cmd_hash_of(name) & (CMD_HASH_SIZE - 1);
+    while (cmd_hash[h]) {
+        const cmd_def_t *d = &cmd_tab[cmd_hash[h] - 1];
+        if (sdb_cmd_eq(name, d->name)) return d;
+        h = (h + 1) & (CMD_HASH_SIZE - 1);
+    }
     return NULL;
 }
 
@@ -1435,6 +2447,7 @@ sdb_ctx_t *sdb_ctx_new(superdb_t *db, const char *password, long long slowlog_us
     sdb_ctx_t *ctx = (sdb_ctx_t*)calloc(1, sizeof *ctx);
     size_t n = sizeof cmd_tab / sizeof cmd_tab[0];
     if (!ctx) return NULL;
+    cmd_hash_build();
     ctx->db = db;
     ctx->slowlog_us = slowlog_us;
     ctx->start_ms = sdb_now_ms();
@@ -1505,6 +2518,9 @@ void sdb_ctx_conn_closed(sdb_ctx_t *ctx) {
 void sdb_session_init(sdb_session_t *s, sdb_ctx_t *ctx) {
     memset(s, 0, sizeof *s);
     s->authed = ctx->password == NULL;
+    sdb_mutex_lock(&ctx->mu);
+    s->id = ++ctx->next_client_id;
+    sdb_mutex_unlock(&ctx->mu);
 }
 
 void sdb_session_free(sdb_session_t *s) {

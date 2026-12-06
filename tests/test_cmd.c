@@ -49,18 +49,20 @@ static int expect(sdb_ctx_t *ctx, sdb_session_t *s, const char *line, const char
  * joining, the way a RESP client sends options. */
 static int expectv(sdb_ctx_t *ctx, sdb_session_t *s, const char *line, const char *want) {
     char buf[512];
-    char **av = (char**)calloc(32, sizeof *av);
-    size_t *al = (size_t*)calloc(32, sizeof *al);
+    const char *args[32];
+    size_t lens[32];
+    char **av = NULL;
+    size_t *al = NULL;
     int argc = 0, quit = 0, ok;
     char *tok;
     sbuf_t out;
     snprintf(buf, sizeof buf, "%s", line);
     for (tok = strtok(buf, " "); tok && argc < 32; tok = strtok(NULL, " ")) {
-        al[argc] = strlen(tok);
-        av[argc] = (char*)malloc(al[argc] + 1);
-        memcpy(av[argc], tok, al[argc] + 1);
+        args[argc] = tok;
+        lens[argc] = strlen(tok);
         argc++;
     }
+    if (sdb_argv_make(args, lens, argc, &av, &al) != 0) return 0;
     sb_init(&out);
     if (!sdb_dispatch(ctx, s, av, al, argc, &out, &quit)) sdb_free_argv(av, al, argc);
     ok = out.len == strlen(want) && memcmp(out.data, want, out.len) == 0;
@@ -300,7 +302,7 @@ int main(void) {
     }
 
     /* ---- admin ---- */
-    CHECK(contains(ctx, &s, "INFO", "superdb_version:2.1.0"), "INFO has version");
+    CHECK(contains(ctx, &s, "INFO", "superdb_version:2.2.0"), "INFO has version");
     CHECK(contains(ctx, &s, "INFO", "keys:"), "INFO has keys");
     CHECK(contains(ctx, &s, "INFO", "cmdstat_get:calls="), "INFO has command stats");
     CHECK(contains(ctx, &s, "COMMAND", "*"), "COMMAND lists commands");

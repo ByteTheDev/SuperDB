@@ -12,6 +12,19 @@
 !bin/superdb-server.exe
 !bin/superdb-cli.exe
 !bin/superdb.exe
+# POSIX build outputs
+bin/superdb
+bin/superdb-server
+bin/superdb-cli
+tests/test_*
+!tests/test_*.c
+!tests/test_tool.sh
+bench/bench_sdb
+bench/bench_sqlite
+bench/bench_net
+bench/probe_fsync
+examples/example
+examples/batch
 # databases & scratch
 *.sdb
 *.sdb.tmp

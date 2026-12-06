@@ -83,7 +83,7 @@ int sdb_pack_zadd(sdb_buf_t *b, double score, const void *m, size_t ml) {
 /* ---------------- durable appends ---------------- */
 
 static void durability_locked(superdb_t *db) {
-    if (db->batch_depth > 0) { db->pending_sync = 1; return; }
+    if (db->batch_depth > 0 || db->group_commit) { db->pending_sync = 1; db->commit_seq++; return; }
     if (db->sync_writes) sdb_fsync(db->log);
     /* else: left in the 1MB stdio buffer; flushed on batch_end/sync/compact/close. */
 }
@@ -139,7 +139,8 @@ void sdb_tx_end_locked(superdb_t *db, int started) {
     sdb_append_locked(db, SDB_OP_TXN_COMMIT, 0, "", 0, NULL, 0);
     db->in_txn = 0;
     if (db->batch_depth > 0) db->batch_depth--;
-    if (db->batch_depth == 0 && db->pending_sync) sdb_flush_pending_locked(db);
+    if (db->batch_depth == 0 && db->pending_sync && !db->group_commit)
+        sdb_flush_pending_locked(db);
 }
 
 /* ---------------- apply (shared by live writes and replay) ---------------- */

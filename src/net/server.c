@@ -46,17 +46,38 @@ static int send_text(sdb_sock_t fd, const char *s) {
     return sdb_net_send_all(fd, s, strlen(s));
 }
 
+/* Fsync policy (--fsync). ALWAYS = every acknowledged write is on disk, made
+ * cheap by group commit; EVERYSEC = a background fsync once a second; NO =
+ * leave it to the OS (the log is still flushed whenever its buffer fills). */
+enum { FSYNC_ALWAYS = 0, FSYNC_EVERYSEC = 1, FSYNC_NO = 2 };
+static int g_fsync = FSYNC_ALWAYS;
+static volatile int g_sync_stop;
+
+/* Replies pile up in one buffer per read burst and leave in a single send().
+ * Before they do, one commit makes every write in the burst durable (and any
+ * write other connections made meanwhile): N pipelined writes cost one fsync. */
+#define OUT_FLUSH_AT (256u * 1024u)
+
+static int flush_out(conn_t *c, sbuf_t *out) {
+    if (g_fsync == FSYNC_ALWAYS) superdb_commit(sdb_ctx_db(c->ctx));
+    if (out->len && sdb_net_send_all(c->fd, out->data, out->len) != 0) return -1;
+    out->len = 0;
+    return 0;
+}
+
 /* Executes every complete request in the buffer. Returns 1 to close the
  * connection (QUIT, SHUTDOWN, protocol error or failed send). */
 static int drain(conn_t *c, char **bufp, size_t *lenp, size_t *offp, size_t *capp) {
+    sbuf_t out;
+    int ret = 0;
+    sb_init(&out);
     for (;;) {
         char **argv = NULL; size_t *arglen = NULL;
         int argc = 0, r = 0, quit = 0, queued;
         size_t consumed = 0;
-        sbuf_t out;
         if (*offp >= *lenp) {
             if (*offp > 0) { *lenp = 0; *offp = 0; }
-            return 0;
+            break;
         }
         {
             size_t avail = *lenp - *offp;
@@ -66,12 +87,13 @@ static int drain(conn_t *c, char **bufp, size_t *lenp, size_t *offp, size_t *cap
             else if (memchr(base, '\n', avail))
                 r = sdb_parse_inline(base, avail, &argv, &arglen, &argc, &consumed);
             else
-                return 0;                       /* need more bytes */
+                break;                          /* need more bytes */
         }
-        if (r == 0) { sdb_free_argv(argv, arglen, argc); return 0; }
+        if (r == 0) { sdb_free_argv(argv, arglen, argc); break; }
         if (r < 0) {
-            send_text(c->fd, "-ERR protocol error\r\n");
-            return 1;
+            sb_str(&out, "-ERR protocol error\r\n");
+            ret = 1;
+            break;
         }
         *offp += consumed;
         if (*offp > *capp / 2) {
@@ -80,18 +102,27 @@ static int drain(conn_t *c, char **bufp, size_t *lenp, size_t *offp, size_t *cap
             *lenp = rem;
             *offp = 0;
         }
-        (void)capp;
         if (argc == 0) { sdb_free_argv(argv, arglen, argc); continue; }
 
-        sb_init(&out);
         queued = sdb_dispatch(c->ctx, &c->sess, argv, arglen, argc, &out, &quit);
         if (!queued) sdb_free_argv(argv, arglen, argc);
-        if (out.len && sdb_net_send_all(c->fd, out.data, out.len) != 0) {
-            sb_free(&out);
-            return 1;
-        }
-        sb_free(&out);
-        if (quit) return 1;
+        if (quit) { ret = 1; break; }
+        if (out.len >= OUT_FLUSH_AT && flush_out(c, &out) != 0) { ret = 1; break; }
+    }
+    if (flush_out(c, &out) != 0) ret = 1;
+    sb_free(&out);
+    return ret;
+}
+
+/* EVERYSEC: one fsync per second, only if something was written. */
+static void sync_main(void *arg) {
+    superdb_t *db = (superdb_t*)arg;
+    unsigned waited = 0;
+    while (!g_sync_stop) {
+        sdb_sleep_ms(50);
+        if (++waited < 20) continue;
+        waited = 0;
+        superdb_sync(db);
     }
 }
 
@@ -159,9 +190,10 @@ static void usage(const char *prog) {
     fprintf(stderr,
         "Usage: %s [--db FILE] [--host ADDR] [--port N] [--max-clients N]\n"
         "          [--requirepass PWD] [--slowlog-us N] [--replicaof HOST:PORT]\n"
-        "          [--primary-auth PWD] [-v]\n"
+        "          [--primary-auth PWD] [--fsync always|everysec|no] [-v]\n"
         "Defaults: --db ./superdb.sdb --host 127.0.0.1 --port 7381 --max-clients 256\n"
         "          --slowlog-us 10000 (log commands slower than this; -1 = off)\n"
+        "          --fsync always (group commit: one fsync per burst of requests)\n"
         "Password can also come from the SUPERDB_PASSWORD environment variable.\n", prog);
 }
 
@@ -199,8 +231,6 @@ static void WINAPI svc_ctrl(DWORD code) {
     }
 }
 
-static int server_run(int argc, char **argv);
-
 static void WINAPI svc_main(DWORD argc, LPSTR *argv) {
     (void)argc; (void)argv;
     g_svc_handle = RegisterServiceCtrlHandlerA(SVC_NAME, svc_ctrl);
@@ -211,6 +241,8 @@ static void WINAPI svc_main(DWORD argc, LPSTR *argv) {
     svc_report(SERVICE_STOPPED, g_svc_rc ? ERROR_SERVICE_SPECIFIC_ERROR : NO_ERROR, (DWORD)g_svc_rc);
 }
 #endif
+
+static int server_run(int argc, char **argv);
 
 int main(int argc, char **argv) {
 #ifdef _WIN32
@@ -246,6 +278,9 @@ static int server_run(int argc, char **argv) {
     long long slowlog_us = 10000;
     int port = 7381;
     size_t max_clients = DEFAULT_MAX_CLIENTS;
+    superdb_options_t dbopts;
+    sdb_thread_t sync_th;
+    int sync_th_on = 0;
     superdb_t *db;
     sdb_sock_t ls;
     sdb_repl_t *repl = NULL;
@@ -260,6 +295,13 @@ static int server_run(int argc, char **argv) {
         else if (strcmp(argv[i], "--primary-auth") == 0 && i + 1 < argc) primary_auth = argv[++i];
         else if (strcmp(argv[i], "--slowlog-us") == 0 && i + 1 < argc) slowlog_us = atoll(argv[++i]);
         else if (strcmp(argv[i], "--replicaof") == 0 && i + 1 < argc) replicaof = argv[++i];
+        else if (strcmp(argv[i], "--fsync") == 0 && i + 1 < argc) {
+            const char *m = argv[++i];
+            if (strcmp(m, "always") == 0) g_fsync = FSYNC_ALWAYS;
+            else if (strcmp(m, "everysec") == 0) g_fsync = FSYNC_EVERYSEC;
+            else if (strcmp(m, "no") == 0) g_fsync = FSYNC_NO;
+            else { fprintf(stderr, "--fsync expects always, everysec or no\n"); return 1; }
+        }
         else if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--verbose") == 0) { /* accepted for compatibility */ }
         else if (strcmp(argv[i], "--service") == 0) { /* Windows SCM mode, handled in main() */ }
         else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) { usage(argv[0]); return 0; }
@@ -270,9 +312,14 @@ static int server_run(int argc, char **argv) {
     if (sdb_net_init() != 0) { fprintf(stderr, "network init failed\n"); return 1; }
     if (sdb_mutex_init(&reg.mu) != 0) { fprintf(stderr, "mutex init failed\n"); return 1; }
 
-    db = superdb_open(dbpath, NULL);
+    memset(&dbopts, 0, sizeof dbopts);
+    dbopts.sync_writes = g_fsync == FSYNC_ALWAYS;
+    dbopts.compact_threshold = 4u * 1024u * 1024u;
+    db = superdb_open(dbpath, &dbopts);
     if (!db) { fprintf(stderr, "cannot open db '%s'\n", dbpath); return 1; }
     if (replicaof) superdb_set_replica(db, 1);
+    if (g_fsync == FSYNC_ALWAYS) superdb_set_group_commit(db, 1);
+    if (g_fsync == FSYNC_EVERYSEC && sdb_thread_start(&sync_th, sync_main, db) == 0) sync_th_on = 1;
 
     g_ctx = sdb_ctx_new(db, password, slowlog_us);
     if (!g_ctx) { fprintf(stderr, "out of memory\n"); superdb_close(db); return 1; }
@@ -380,6 +427,7 @@ static int server_run(int argc, char **argv) {
     }
 
     if (repl) sdb_repl_stop(repl);
+    if (sync_th_on) { g_sync_stop = 1; sdb_thread_join(&sync_th); }
     sdb_net_close(ls);
     sdb_ctx_free(g_ctx);
     g_ctx = NULL;

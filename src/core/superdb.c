@@ -113,6 +113,7 @@ static void destroy_db(superdb_t *db) {
     free_all_entries(db);
     free(db->buckets);
     sdb_buf_free(&db->delta);
+    sdb_cond_destroy(&db->sync_cv);
     sdb_mutex_destroy(&db->lock);
     free(db);
 }
@@ -141,6 +142,7 @@ superdb_t *superdb_open(const char *path, const superdb_options_t *opts) {
     if (!db->buckets) { free(db); return NULL; }
     db->rng = (uint64_t)sdb_now_us() ^ (uint64_t)(uintptr_t)db;
     if (sdb_mutex_init(&db->lock) != 0) { free(db->buckets); free(db); return NULL; }
+    if (sdb_cond_init(&db->sync_cv) != 0) { sdb_mutex_destroy(&db->lock); free(db->buckets); free(db); return NULL; }
 
     f = fopen(path, "rb");
     if (!f) {
@@ -1632,6 +1634,51 @@ int superdb_batch_end(superdb_t *db) {
     sdb_lock(db);
     if (db->batch_depth > 0) db->batch_depth--;
     if (db->batch_depth == 0 && db->pending_sync) sdb_flush_pending_locked(db);
+    sdb_unlock(db);
+    return 0;
+}
+
+void superdb_set_group_commit(superdb_t *db, int on) {
+    if (!db) return;
+    sdb_lock(db);
+    db->group_commit = on ? 1 : 0;
+    if (!on && db->pending_sync && db->batch_depth == 0) sdb_flush_pending_locked(db);
+    sdb_unlock(db);
+}
+
+int superdb_commit(superdb_t *db) {
+    uint64_t need;
+    if (!db) return -1;
+    sdb_lock(db);
+    need = db->commit_seq;
+    /* Leader/follower group commit. The leader fsyncs a duplicate descriptor
+     * with the lock RELEASED, so other writers keep appending meanwhile and
+     * the next leader's single fsync covers all of them. Everyone whose write
+     * is covered by an fsync in flight just waits for it. Flushing even inside
+     * another thread's batch/txn is safe: a half-written txn on disk is
+     * dropped at replay. */
+    while (db->synced_seq < need) {
+        uint64_t target;
+        int fd;
+        if (db->syncing) { sdb_cond_wait(&db->sync_cv, &db->lock); continue; }
+        if (!db->pending_sync) { db->synced_seq = db->commit_seq; break; }  /* flushed elsewhere */
+        db->syncing = 1;
+        target = db->commit_seq;
+        db->pending_sync = 0;
+        fd = -1;
+        if (db->sync_writes) {
+            fd = sdb_dup_flushed(db->log);
+            if (fd < 0) sdb_fsync(db->log);          /* cannot dup: fsync under the lock */
+        } else if (db->log) {
+            fflush(db->log);                         /* sync_writes=0: flush only */
+        }
+        sdb_unlock(db);
+        sdb_sync_fd(fd);                             /* fsync + close; no-op for -1 */
+        sdb_lock(db);
+        db->syncing = 0;
+        if (db->synced_seq < target) db->synced_seq = target;
+        sdb_cond_broadcast(&db->sync_cv);
+    }
     sdb_unlock(db);
     return 0;
 }

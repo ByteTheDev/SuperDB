@@ -19,6 +19,11 @@ static unsigned __stdcall sdb_tramp(void *p) {
     return 0;
 }
 
+int sdb_cond_init(sdb_cond_t *c) { InitializeConditionVariable(c); return 0; }
+void sdb_cond_destroy(sdb_cond_t *c) { (void)c; }
+void sdb_cond_wait(sdb_cond_t *c, sdb_mutex_t *m) { SleepConditionVariableCS(c, m, INFINITE); }
+void sdb_cond_broadcast(sdb_cond_t *c) { WakeAllConditionVariable(c); }
+
 int sdb_mutex_init(sdb_mutex_t *m) { InitializeCriticalSection(m); return 0; }
 void sdb_mutex_destroy(sdb_mutex_t *m) { DeleteCriticalSection(m); }
 
@@ -55,6 +60,11 @@ static void *sdb_tramp(void *p) {
     t.fn(t.arg);
     return NULL;
 }
+
+int sdb_cond_init(sdb_cond_t *c) { return pthread_cond_init(c, NULL); }
+void sdb_cond_destroy(sdb_cond_t *c) { pthread_cond_destroy(c); }
+void sdb_cond_wait(sdb_cond_t *c, sdb_mutex_t *m) { pthread_cond_wait(c, m); }
+void sdb_cond_broadcast(sdb_cond_t *c) { pthread_cond_broadcast(c); }
 
 int sdb_mutex_init(sdb_mutex_t *m) { return pthread_mutex_init(m, NULL); }
 void sdb_mutex_destroy(sdb_mutex_t *m) { pthread_mutex_destroy(m); }

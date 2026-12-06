@@ -22,6 +22,8 @@ typedef struct sdb_session {
     int in_multi;               /* between MULTI and EXEC/DISCARD */
     sdb_queued_t *q;
     size_t nq, qcap;
+    uint64_t id;                /* CLIENT ID */
+    char name[64];              /* CLIENT SETNAME */
 } sdb_session_t;
 
 /* password: NULL = no authentication. slowlog_us: log commands slower than

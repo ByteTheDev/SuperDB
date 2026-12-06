@@ -4,6 +4,7 @@
 #   make            server + cli + project tool
 #   make test       all unit tests + tool roundtrip
 #   make bench      quick perf check (nosync + durable batch)
+#   make bench-net  build the TCP load generator (pipelining, many clients)
 #   make examples   example programs
 #   make install    install headers/lib/bins (PREFIX, default /usr/local)
 #   make clean
@@ -60,8 +61,9 @@ LIB_STATIC := lib/libsuperdb.a
 TESTS := tests/test_basic$(EXE) tests/test_batch$(EXE) tests/test_resp$(EXE) \
          tests/test_types$(EXE) tests/test_txn$(EXE) tests/test_cmd$(EXE) \
          tests/test_compact$(EXE) tests/test_repl$(EXE) tests/test_fuzz$(EXE) \
-         tests/test_zset$(EXE)
+         tests/test_zset$(EXE) tests/test_group$(EXE) tests/test_ext$(EXE)
 BENCH_SDB := bench/bench_sdb$(EXE)
+BENCH_NET := bench/bench_net$(EXE)
 EXAMPLES := examples/example$(EXE) examples/batch$(EXE)
 
 ALL_OBJS := $(CORE_OBJS) $(PROTO_OBJS) $(CMD_OBJS) $(NET_OBJS) $(SERVER_SRCS:.c=.o) $(TOOL_SRCS:.c=.o) $(CLIENT_SRCS:.c=.o)
@@ -102,6 +104,9 @@ CMD_TEST_OBJS := $(CORE_OBJS) $(PROTO_OBJS) $(CMD_OBJS) $(NET_OBJS)
 tests/test_types$(EXE): tests/test_types.c $(CORE_OBJS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@ $(LDFLAGS) $(LDLIBS)
 
+tests/test_group$(EXE): tests/test_group.c $(CORE_OBJS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@ $(LDFLAGS) $(LDLIBS)
+
 tests/test_zset$(EXE): tests/test_zset.c $(CORE_OBJS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@ $(LDFLAGS) $(LDLIBS)
 
@@ -117,6 +122,9 @@ tests/test_repl$(EXE): tests/test_repl.c $(CORE_OBJS)
 tests/test_cmd$(EXE): tests/test_cmd.c $(CMD_TEST_OBJS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@ $(LDFLAGS) $(LDLIBS)
 
+tests/test_ext$(EXE): tests/test_ext.c $(CMD_TEST_OBJS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@ $(LDFLAGS) $(LDLIBS)
+
 tests/test_fuzz$(EXE): tests/test_fuzz.c $(CMD_TEST_OBJS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@ $(LDFLAGS) $(LDLIBS)
 
@@ -126,6 +134,8 @@ test check: $(BIN_SERVER) $(BIN_CLI) $(BIN_TOOL) $(TESTS)
 	./tests/test_resp$(EXE)
 	./tests/test_types$(EXE)
 	./tests/test_zset$(EXE)
+	./tests/test_group$(EXE)
+	./tests/test_ext$(EXE)
 	./tests/test_txn$(EXE)
 	./tests/test_compact$(EXE)
 	./tests/test_repl$(EXE)
@@ -136,6 +146,14 @@ test check: $(BIN_SERVER) $(BIN_CLI) $(BIN_TOOL) $(TESTS)
 # --- benchmarks & examples ---
 $(BENCH_SDB): bench/bench_sdb.c $(CORE_OBJS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@ $(LDFLAGS) $(LDLIBS)
+
+# TCP load generator (POSIX only): `make bench-net`, with a server already running.
+$(BENCH_NET): bench/bench_net.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@ $(LDFLAGS) -lpthread
+
+bench-net: $(BENCH_NET)
+	@echo "run: ./bin/superdb-server --db /tmp/b.sdb --port 7399 &"
+	@echo "     ./$(BENCH_NET) --port 7399 --clients 4 --pipeline 100 --op set"
 
 bench: $(BENCH_SDB)
 	./$(BENCH_SDB) --n 100000 --nosync --skip-mixed
@@ -159,9 +177,9 @@ install: all $(LIB_STATIC)
 clean:
 	rm -f $(ALL_OBJS) $(ALL_OBJS:.o=.d)
 	rm -f tests/*.o tests/*.d bench/*.o bench/*.d examples/*.o examples/*.d
-	rm -f $(TESTS) $(BENCH_SDB) $(EXAMPLES) $(LIB_STATIC)
+	rm -f $(TESTS) $(BENCH_SDB) $(BENCH_NET) $(EXAMPLES) $(LIB_STATIC)
 	rm -f *.sdb *.sdb.tmp bench_*.sdb* test_*.sdb* *.db *.db-wal *.db-shm *.db-journal
 
-.PHONY: all lib test check bench examples install clean
+.PHONY: all lib test check bench bench-net examples install clean
 
 -include $(ALL_OBJS:.o=.d)

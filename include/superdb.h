@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define SUPERDB_VERSION "2.1.0"
+#define SUPERDB_VERSION "2.2.0"
 
 /* Opaque database handle */
 typedef struct superdb superdb_t;
@@ -226,6 +226,15 @@ int superdb_backup(superdb_t *db, const char *dst_path);
 void superdb_batch_begin(superdb_t *db);
 int  superdb_batch_end(superdb_t *db);  /* 0=ok, fsyncs once if needed */
 int  superdb_sync(superdb_t *db);       /* flush + fsync now */
+
+/* ---- multi-writer group commit ---- Unlike batch_begin/end (one shared depth
+ * counter), this is safe with many concurrent writers: while on, writes are
+ * only appended; each writer calls superdb_commit() before acknowledging its
+ * client. The first commit after a set of writes performs ONE fsync covering
+ * everyone's data; later commits find nothing pending and return at once.
+ * Durability is the same as sync_writes=1, at a fraction of the fsyncs. */
+void superdb_set_group_commit(superdb_t *db, int on);
+int  superdb_commit(superdb_t *db);     /* 0 = ok; no-op when nothing is pending */
 
 /* ---- transactions ---- Writes between txn_begin and txn_commit are logged
  * inside a TXN_BEGIN/TXN_COMMIT pair. After a crash, replay applies the group

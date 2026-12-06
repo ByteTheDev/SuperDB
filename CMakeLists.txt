@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.15)
-project(superdb VERSION 2.1.0 LANGUAGES C)
+project(superdb VERSION 2.2.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -68,7 +68,7 @@ endif()
 # --- tests ---
 enable_testing()
 # core-only: basic, batch, typed values, sorted sets, transactions, compaction, replication
-foreach(t basic batch types zset txn compact repl)
+foreach(t basic batch types zset txn compact repl group)
   add_executable(test_${t} tests/test_${t}.c)
   target_include_directories(test_${t} PRIVATE include src/core)
   target_link_libraries(test_${t} PRIVATE superdb Threads::Threads)
@@ -76,7 +76,7 @@ foreach(t basic batch types zset txn compact repl)
 endforeach()
 
 # command layer: needs the command dispatcher and the networking/replica modules
-foreach(t cmd fuzz)
+foreach(t cmd fuzz ext)
   add_executable(test_${t} tests/test_${t}.c)
   target_include_directories(test_${t} PRIVATE include src src/core src/proto src/net)
   target_link_libraries(test_${t} PRIVATE superdb_proto superdb Threads::Threads)
