@@ -1,8 +1,8 @@
 #!/bin/sh
-# install.sh — build + install SuperDB (POSIX).
+# install.sh — build + install SuperDB (Linux, macOS, other POSIX).
 #   sh tools/install.sh [--prefix ~/.local] [--no-assoc] [--no-vscode]
 # Installs: superdb-server, superdb-cli, superdb, libsuperdb.a, superdb.h,
-# .sdb association (Linux), VS Code extension.
+# .sdb association (Linux; manual on macOS), VS Code extension.
 set -u
 
 PREFIX="${HOME}/.local"
