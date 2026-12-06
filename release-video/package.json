@@ -1,0 +1,24 @@
+{
+  "name": "release-video",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "audio": "bun scripts/score.mjs && bun scripts/sfx.mjs",
+    "stills": "bun scripts/stills.mjs",
+    "studio": "bun --bun node_modules/@remotion/cli/remotion-cli.js studio src/index.ts",
+    "render": "bun --bun node_modules/@remotion/cli/remotion-cli.js render src/index.ts Release out/release.mp4 --codec h264 --crf 17 --overwrite"
+  },
+  "dependencies": {
+    "@remotion/cli": "4.0.290",
+    "@remotion/google-fonts": "4.0.290",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "remotion": "4.0.290",
+    "@remotion/bundler": "4.0.290",
+    "@remotion/renderer": "4.0.290"
+  },
+  "devDependencies": {
+    "@types/react": "18.3.12",
+    "typescript": "5.6.3"
+  }
+}
