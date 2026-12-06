@@ -17,6 +17,7 @@
 #include <string.h>
 
 #ifndef _WIN32
+#  include <signal.h>
 #  include <sys/socket.h>
 #endif
 
@@ -165,6 +166,12 @@ int main(int argc, char **argv) {
     sdb_sock_t ls;
     sdb_repl_t *repl = NULL;
     int i;
+
+#ifndef _WIN32
+    /* A client may disconnect mid-send: let send() return EPIPE instead of
+     * delivering SIGPIPE, which would kill the server (macOS and Linux). */
+    signal(SIGPIPE, SIG_IGN);
+#endif
 
     for (i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--db") == 0 && i + 1 < argc) dbpath = argv[++i];

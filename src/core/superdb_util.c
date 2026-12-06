@@ -18,6 +18,9 @@
 #  include <unistd.h>
 #  include <sys/time.h>
 #  include <time.h>
+#  ifdef __APPLE__
+#    include <fcntl.h>   /* F_FULLFSYNC */
+#  endif
 #endif
 
 int sdb_buf_put(sdb_buf_t *b, const void *p, size_t n) {
@@ -113,7 +116,16 @@ void sdb_fsync(FILE *f) {
 #ifdef _WIN32
     _commit(_fileno(f));
 #else
-    fsync(fileno(f));
+    {
+        int fd = fileno(f);
+#if defined(__APPLE__) && defined(F_FULLFSYNC)
+        /* macOS fsync() only pushes data to the drive cache; F_FULLFSYNC asks
+         * the drive itself to flush (Apple's durability recommendation).
+         * Fall back to fsync() on filesystems that do not support it. */
+        if (fcntl(fd, F_FULLFSYNC) == 0) return;
+#endif
+        fsync(fd);
+    }
 #endif
 }
 
