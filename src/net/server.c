@@ -21,6 +21,8 @@
 #  include <netinet/tcp.h>
 #endif
 
+static int server_run(int argc, char **argv);
+
 #define CLIENT_BUF_MAX (8u * 1024u * 1024u)
 #define DEFAULT_MAX_CLIENTS 256
 
@@ -199,7 +201,6 @@ static void WINAPI svc_ctrl(DWORD code) {
     }
 }
 
-static int server_run(int argc, char **argv);
 
 static void WINAPI svc_main(DWORD argc, LPSTR *argv) {
     (void)argc; (void)argv;
