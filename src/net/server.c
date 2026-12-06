@@ -197,6 +197,8 @@ static void usage(const char *prog) {
         "Password can also come from the SUPERDB_PASSWORD environment variable.\n", prog);
 }
 
+static int server_run(int argc, char **argv);
+
 #ifdef _WIN32
 /* ---- Windows service mode (`superdb-server --service`) ----------------
  * Started by the Service Control Manager (see `superdb service install`).
@@ -241,8 +243,6 @@ static void WINAPI svc_main(DWORD argc, LPSTR *argv) {
     svc_report(SERVICE_STOPPED, g_svc_rc ? ERROR_SERVICE_SPECIFIC_ERROR : NO_ERROR, (DWORD)g_svc_rc);
 }
 #endif
-
-static int server_run(int argc, char **argv);
 
 int main(int argc, char **argv) {
 #ifdef _WIN32
