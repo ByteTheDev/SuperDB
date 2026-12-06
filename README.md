@@ -58,6 +58,20 @@ make
 make test
 ```
 
+### macOS (make)
+
+The Xcode Command Line Tools provide `make` and clang:
+
+```sh
+xcode-select --install       # once, if make/clang are missing
+make
+make test
+```
+
+`tools/install.sh` works on macOS too. `.sdb` file association is manual
+(there is no CLI-registered handler without an app bundle) — `superdb assoc`
+prints the Finder / `duti` steps.
+
 ### Embed it (local-first, no server)
 
 ```c
@@ -146,7 +160,8 @@ binary safety.
          └───────────────────┘
 ```
 
-- **Write:** append record + `fflush` + `fsync` (`sync_writes=1`).
+- **Write:** append record + `fflush` + `fsync` (`sync_writes=1`; on macOS
+  this is `F_FULLFSYNC`, so the drive cache is flushed too).
 - **Read:** hash lookup; lazy expiry check.
 - **Open:** replay log, verify CRC per record, **truncate torn tail**
   (crash mid-write is recovered automatically — verified by test).

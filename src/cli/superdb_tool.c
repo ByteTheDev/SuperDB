@@ -53,6 +53,9 @@
 #  include <netinet/in.h>
 #  include <arpa/inet.h>
 #  include <netdb.h>
+#  ifdef __APPLE__
+#    include <mach-o/dyld.h>   /* _NSGetExecutablePath */
+#  endif
 #  define PATH_SEP '/'
 #  define EXE_SUF ""
 #endif
@@ -288,6 +291,11 @@ static void exe_dir(char *out, size_t cap) {
         ssize_t n = -1;
 #ifdef __linux__
         n = readlink("/proc/self/exe", tmp, sizeof tmp - 1);
+#elif defined(__APPLE__)
+        {
+            uint32_t sz = (uint32_t)sizeof tmp;
+            if (_NSGetExecutablePath(tmp, &sz) == 0) n = (ssize_t)strlen(tmp);
+        }
 #endif
         if (n <= 0) {
             /* fallback: argv0 as given */
@@ -1408,26 +1416,28 @@ static int tcp_probe(const char *host, int port) {
         return ok;
     }
 #else
-    int s, ok;
-    struct sockaddr_in a;
-    struct timeval tv;
-    uint32_t ip = inet_addr(host);
-    s = socket(AF_INET, SOCK_STREAM, 0);
-    if (s < 0) return 0;
-    tv.tv_sec = 0;
-    tv.tv_usec = 500000;
-    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-    memset(&a, 0, sizeof a);
-    a.sin_family = AF_INET;
-    a.sin_port = htons((unsigned short)port);
-    if (ip == INADDR_NONE) {
-        struct hostent *h = gethostbyname(host);
-        if (!h) { close(s); return 0; }
-        memcpy(&a.sin_addr, h->h_addr_list[0], sizeof a.sin_addr);
-    } else a.sin_addr.s_addr = ip;
-    ok = connect(s, (struct sockaddr *)&a, sizeof a) == 0;
-    close(s);
+    /* getaddrinfo is POSIX and stays visible on macOS under
+     * _POSIX_C_SOURCE (gethostbyname does not). */
+    struct addrinfo hints, *res = NULL, *ai;
+    char portbuf[16];
+    int ok = 0;
+    snprintf(portbuf, sizeof portbuf, "%d", port);
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(host, portbuf, &hints, &res) != 0) return 0;
+    for (ai = res; ai && !ok; ai = ai->ai_next) {
+        int s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        struct timeval tv;
+        if (s < 0) continue;
+        tv.tv_sec = 0;
+        tv.tv_usec = 500000;
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+        ok = connect(s, ai->ai_addr, ai->ai_addrlen) == 0;
+        close(s);
+    }
+    freeaddrinfo(res);
     return ok;
 #endif
 }
