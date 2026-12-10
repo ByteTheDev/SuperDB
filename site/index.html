@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SuperDB 2.2 — a database that is a file</title>
+<meta name="description" content="A key-value database in pure C99. One append-only file, an in-memory index, no dependencies.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <a class="word" href="#top">SuperDB</a>
+  <nav><a href="#file">The file</a><a href="#try">Try it</a><a href="#speed">Speed</a><a href="#commit">Group commit</a><a href="#crash">Crashes</a><a href="#commands">Commands</a><a href="#install">Install</a></nav>
+  <a href="https://github.com/bytethedev/superdb" class="gh">GitHub&nbsp;→</a>
+</header>
+<main id="top">
+<section class="hero">
+  <p class="rel">Release 2.2 &middot; 9 December 2026</p>
+  <h1>A database<br>is a <span class="mark">file.</span></h1>
+  <div class="hero-grid">
+    <div>
+      <p class="lede">SuperDB is a key-value store written in C99 with no dependencies. Every write is appended to one log file. An in-memory hash table answers reads. A crash can cost you the write that was in flight and nothing else.</p>
+      <p class="lede">It speaks enough Redis that your existing client library probably connects. You can also skip the server and link it straight into your program.</p>
+      <div class="cta"><a class="btn" href="#install">Build it</a><a class="btn alt" href="#try">Poke at it first</a></div>
+    </div>
+    <figure class="dump" id="dump">
+      <figcaption>$ superdb set greeting "hello, local-first"<br>$ superdb set visits 1<br>$ superdb set visits 2<br>$ od -A d -t x1z data.sdb</figcaption>
+      <pre id="dump-pre"></pre>
+      <p class="dump-note">That is the whole database. 107 bytes, three writes, captured from the 2.1 build.</p>
+    </figure>
+  </div>
+</section>
+
+<section class="file" id="file">
+  <h2>What those bytes mean</h2>
+  <p class="intro">A four-byte magic number, then one record per write. Each record is a 21-byte header followed by the key and value. The first field is a CRC32 of everything after it, which is how a torn write gets noticed.</p>
+  <div class="scroll"><table class="spec" id="spec">
+    <thead><tr><th>Offset</th><th>crc32</th><th>op</th><th>expire_at</th><th>klen</th><th>vlen</th><th>key</th><th>value</th></tr></thead>
+    <tbody>
+      <tr><td>0</td><td colspan="7" class="muted">53 44 42 32 &nbsp; &ldquo;SDB2&rdquo; file header</td></tr>
+      <tr><td>4</td><td>90 c3 b4 68</td><td>01 <i>SET</i></td><td>0 <i>never</i></td><td>8</td><td>18</td><td>greeting</td><td>hello, local-first</td></tr>
+      <tr><td>51</td><td>a3 d7 bb 9f</td><td>01 <i>SET</i></td><td>0</td><td>6</td><td>1</td><td>visits</td><td>1</td></tr>
+      <tr><td>79</td><td>19 86 b2 06</td><td>01 <i>SET</i></td><td>0</td><td>6</td><td>1</td><td>visits</td><td>2</td></tr>
+    </tbody>
+  </table></div>
+  <div class="two">
+    <p><b>Reading</b> never touches the disk. The log is replayed on open into a hash table, so a GET is one hash and one compare. The second <i>visits</i> record supersedes the first; the old bytes are dead weight until compaction rewrites the file.</p>
+    <p><b>Opening</b> after a crash replays records and checks each CRC. At the first bad record it truncates the file there. Compaction writes the live keys to a temp file and renames it over the original, so it is atomic.</p>
+  </div>
+</section>
+
+<section class="try" id="try">
+  <h2>Try it</h2>
+  <p class="intro">This terminal runs a small JavaScript stand-in that mimics SuperDB's replies. It is not the C engine, but the commands and output format match.</p>
+  <div class="term-wrap">
+    <div class="term">
+      <div class="term-bar"><span>superdb-cli &nbsp;127.0.0.1:7381</span><em id="dbsize">0 keys</em></div>
+      <div class="term-body" id="term-out"></div>
+      <form class="term-in" id="term-form"><span>&gt;</span><input id="term-input" autocomplete="off" spellcheck="false" placeholder="type HELP"></form>
+    </div>
+    <aside class="chips">
+      <h4>Things to run</h4>
+      <button>SET greeting "hello, local-first"</button>
+      <button>GET greeting</button>
+      <button>INCR visits</button>
+      <button>ZADD scores 120 ann 95 bob</button>
+      <button>ZINCRBY scores 40 bob</button>
+      <button>ZREVRANGE scores 0 9 WITHSCORES</button>
+      <button>HSET user:1 name Ada lang C</button>
+      <button>HGETALL user:1</button>
+      <button>LPUSH queue a b c</button>
+      <button>LRANGE queue 0 -1</button>
+      <button>SET session abc EX 30</button>
+      <button>TTL session</button>
+      <button>KEYS *</button>
+    </aside>
+  </div>
+</section>
+
+<section class="speed" id="speed">
+  <h2>Speed</h2>
+  <p class="intro">Same machine, 16-byte keys, 100-byte values, SQLite configured to the same durability. Sources are in <code>bench/</code>; run them yourself before you believe a word of this.</p>
+  <div class="bench">
+    <div class="brow"><div class="bname">Durable SET<small>fsync every write</small></div><div class="bars"><div class="bar sd" style="--w:100%"><span>SuperDB 510/s</span></div><div class="bar sq" style="--w:20.8%"><span>SQLite 106/s</span></div></div><div class="bx">4.8×</div></div>
+    <div class="brow"><div class="bname">Durable SET, batched<small>one fsync per 1,000</small></div><div class="bars"><div class="bar sd" style="--w:100%"><span>SuperDB 324,000/s</span></div><div class="bar sq" style="--w:21.6%"><span>SQLite 70,000/s</span></div></div><div class="bx">4.6×</div></div>
+    <div class="brow"><div class="bname">Fast SET<small>no fsync, batched</small></div><div class="bars"><div class="bar sd" style="--w:100%"><span>SuperDB 1,400,000/s</span></div><div class="bar sq" style="--w:14.6%"><span>SQLite 205,000/s</span></div></div><div class="bx">6.8×</div></div>
+    <div class="brow"><div class="bname">GET, key present<small>vs SQLite in WAL mode</small></div><div class="bars"><div class="bar sd" style="--w:100%"><span>SuperDB 3.8–4.4M/s</span></div><div class="bar sq" style="--w:7.5%"><span>SQLite 306,000/s</span></div></div><div class="bx">12×</div></div>
+  </div>
+  <p class="foot">GET against SQLite with <code>synchronous=FULL</code> is 18,000/s, which is where the 240&times; in the README comes from. Reproduce: <code>bench/bench_sdb --n 100000 --sync --batch 1000</code></p>
+</section>
+
+<section class="commit" id="commit">
+  <h2>One fsync, many writers</h2>
+  <p class="intro">Before 2.2 the server called <code>fsync</code> once per command. Now writes from every connection, and every request in a pipeline, queue behind a single leader-elected <code>fsync</code>. Nothing is acknowledged before it is on disk. A 100-deep SET pipeline went from about 5k to 100k+ durable ops/s; 32 clients doing one SET at a time went from 5.7k to 28k.</p>
+  <div class="gc">
+    <div class="gc-controls">
+      <div class="seg" id="gc-mode"><button class="on" data-m="old">2.1: fsync per command</button><button data-m="new">2.2: group commit</button></div>
+      <label>Clients: <b id="gc-n-out">16</b><input type="range" id="gc-n" min="2" max="32" value="16"></label>
+      <div class="gc-readout"><div><span id="gc-ops">0</span><small>acks per second</small></div><div><span id="gc-fs">0</span><small>fsyncs per second</small></div></div>
+    </div>
+    <canvas id="gc-canvas" height="320"></canvas>
+  </div>
+  <p class="foot">The animation is a sketch of the mechanism, not a measurement. The measured numbers are in the paragraph above.</p>
+</section>
+
+<section class="crash" id="crash">
+  <h2>Pulling the plug</h2>
+  <p class="intro">Append a few records, then kill the process mid-write. The last record is left half-written. Reopen the database and watch it get cut off at the bad CRC. Everything that was acknowledged is still there.</p>
+  <div class="crash-stage">
+    <div class="log" id="log"></div>
+    <div class="crash-actions">
+      <button class="btn" id="c-write">Append a SET</button>
+      <button class="btn danger" id="c-kill">kill -9 mid-write</button>
+      <button class="btn alt" id="c-recover">Reopen database</button>
+      <div class="c-status" id="c-status"></div>
+    </div>
+  </div>
+</section>
+
+<section class="commands" id="commands">
+  <h2>Commands</h2>
+  <p class="intro">Strings, keys, lists, hashes, sets, sorted sets, transactions. The ones underlined in red arrived in 2.2. Exact syntax lives in <code>docs/PROTOCOL.md</code>.</p>
+  <div class="cmd-grid" id="cmd-grid"></div>
+  <p class="foot">Limits by design: keys up to 64 KB with no NUL, values up to 64 MB, one file per database, 256 clients by default. Transactions do not roll back. Replication is one-way, primary to read-only replica.</p>
+</section>
+
+<section class="install" id="install">
+  <h2>Build it</h2>
+  <div class="tabs">
+    <div class="tab-bar" id="tabs"><button class="on" data-t="win">Windows</button><button data-t="posix">macOS / Linux</button><button data-t="cmake">CMake</button><button data-t="embed">Embed</button></div>
+    <pre class="tab on" data-t="win"><code>:: no make needed
+build.bat
+bin\superdb-server.exe --db .\data.sdb --port 7381
+bin\superdb-cli.exe SET hello world</code></pre>
+    <pre class="tab" data-t="posix"><code>make
+./bin/superdb-server --db ./data.sdb --port 7381 --fsync always
+./bin/superdb-cli SET hello world
+make test</code></pre>
+    <pre class="tab" data-t="cmake"><code>cmake -B build
+cmake --build build
+cmake --install build</code></pre>
+    <pre class="tab" data-t="embed"><code>#include "superdb.h"
+
+superdb_t *db = superdb_open("./hello.sdb", NULL);
+superdb_set_str(db, "greeting", "hello, local-first!");
+char *v = superdb_get_str(db, "greeting");
+superdb_free(v);
+superdb_close(db);</code></pre>
+  </div>
+  <p class="foot">MIT licensed. Windows, Linux, macOS.</p>
+</section>
+</main>
+<footer><span>SuperDB 2.2.0</span><a href="https://github.com/bytethedev/superdb">github.com/bytethedev/superdb</a></footer>
+<script src="script.js"></script>
+</body>
+</html>
