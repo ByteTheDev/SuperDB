@@ -19,6 +19,10 @@
 #define SDB_T_ZSET   5
 
 typedef struct sdb_entry {
+    /* NOTE: key is a separate heap allocation (not a flexible array member) on
+     * purpose: struct layout is relied on by store/log serialization and ABI.
+     * A flexible array member was considered for cache locality but rejected
+     * as risky. */
     char *key;
     size_t klen;        /* cached strlen(key) */
     uint64_t hash;      /* cached FNV-1a(key) */
@@ -61,7 +65,7 @@ struct superdb {
     sdb_buf_t delta;
     int delta_on;
     size_t dead_at_snap;
-    sdb_mutex_t lock;
+    sdb_mutex_t lock;   /* TODO: convert to RW lock (item 22) — touches many files; skipped to avoid conflicts */
     char errmsg[256];
 };
 

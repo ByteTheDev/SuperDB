@@ -45,12 +45,21 @@ static void drop_locked(superdb_t *db, const char *key, size_t klen, uint64_t h)
     remove_key(db, key, klen, h);
 }
 
-/* Lookup that treats an expired key as absent (and drops it, logging DEL). */
+/* Lookup that treats an expired key as absent.
+ *
+ * Expired removal is performed in-memory only here: we drop the entry from
+ * the index and account for it, but do NOT append a DEL to the log. The log
+ * still carries the original record with its expire_at, and replay + the
+ * startup sweep (sdb_sweep_expired_locked) already discard expired entries,
+ * so durability/recovery is unaffected. This keeps the read path free of
+ * durable writes (append + fsync). Tradeoff: the stale record remains in the
+ * log until the next compaction, which is acceptable and consistent with how
+ * sweep_expired handles expiry. */
 static sdb_entry_t *live_locked(superdb_t *db, const char *key, size_t klen, uint64_t h) {
     sdb_entry_t *e = sdb_lookup_h_locked(db, key, klen, h);
     if (e && e->expire_at && sdb_now_ms() >= e->expire_at) {
         db->expired_keys++;
-        drop_locked(db, key, klen, h);
+        remove_key(db, key, klen, h);   /* in-memory only; no log append/fsync */
         return NULL;
     }
     return e;
@@ -397,17 +406,22 @@ int superdb_set_ex_str(superdb_t *db, const char *key, const char *val, int64_t 
 int superdb_get_ex(superdb_t *db, const char *key, void **out, size_t *out_len) {
     sdb_entry_t *e;
     size_t klen;
+    uint64_t h;
     char *p;
     int rc = 1;
     if (out) *out = NULL;
     if (out_len) *out_len = 0;
     if (!db || !key || !out) return 0;
     klen = strlen(key);
+    h = sdb_hash_len(key, klen);
     sdb_lock(db);
-    e = live_locked(db, key, klen, sdb_hash_len(key, klen));
+    e = live_locked(db, key, klen, h);
     if (!e) { db->misses++; sdb_unlock(db); return 0; }
     db->hits++;
     if (e->type != SDB_T_STRING) { sdb_unlock(db); return wrongtype(db); }
+    /* TODO(perf): value copy happens under the lock because the entry may be
+     * freed/replaced by another thread once we unlock; a refcount or
+     * copy-on-read buffer would let us allocate+memcpy outside the lock. */
     p = (char*)malloc(e->vlen + 1);
     if (!p) { sdb_unlock(db); return SUPERDB_ERR; }
     if (e->vlen) memcpy(p, e->val, e->vlen);
@@ -477,25 +491,31 @@ int superdb_getset(superdb_t *db, const char *key, const void *val, size_t vlen,
 int superdb_msetnx(superdb_t *db, size_t n, const char *const *keys,
                    const void *const *vals, const size_t *vlens) {
     size_t i;
+    size_t *klens;
     int started, rc = 1, exists = 0;
     if (!db || n == 0 || !keys || !vals || !vlens) return SUPERDB_ERR;
+    klens = (size_t*)malloc(n * sizeof(*klens));
+    if (!klens) return SUPERDB_ERR;
     for (i = 0; i < n; i++) {
-        if (!key_ok(keys[i]) || (vlens[i] && !vals[i]) || vlens[i] > SDB_MAX_VAL) return SUPERDB_ERR;
+        if (!key_ok(keys[i]) || (vlens[i] && !vals[i]) || vlens[i] > SDB_MAX_VAL) {
+            free(klens); return SUPERDB_ERR;
+        }
+        klens[i] = strlen(keys[i]);   /* compute once per key */
     }
     sdb_lock(db);
     started = sdb_tx_begin_locked(db);
-    if (started < 0) { sdb_unlock(db); return SUPERDB_ERR; }
+    if (started < 0) { sdb_unlock(db); free(klens); return SUPERDB_ERR; }
     for (i = 0; i < n && !exists; i++) {
-        size_t kl = strlen(keys[i]);
-        if (live_locked(db, keys[i], kl, sdb_hash_len(keys[i], kl))) exists = 1;
+        if (live_locked(db, keys[i], klens[i], sdb_hash_len(keys[i], klens[i]))) exists = 1;
     }
     if (exists) {
         sdb_tx_end_locked(db, started);
         sdb_unlock(db);
+        free(klens);
         return 0;
     }
     for (i = 0; i < n; i++) {
-        if (write_locked(db, SDB_OP_SET, 0, keys[i], strlen(keys[i]), vals[i], vlens[i]) != 0) {
+        if (write_locked(db, SDB_OP_SET, 0, keys[i], klens[i], vals[i], vlens[i]) != 0) {
             rc = SUPERDB_ERR;
             break;
         }
@@ -503,6 +523,7 @@ int superdb_msetnx(superdb_t *db, size_t n, const char *const *keys,
     sdb_tx_end_locked(db, started);
     sdb_maybe_compact_locked(db);
     sdb_unlock(db);
+    free(klens);
     return rc;
 }
 
@@ -613,7 +634,6 @@ int64_t superdb_incr(superdb_t *db, const char *key, int64_t by, int *ok) {
     sdb_entry_t *e;
     int64_t cur = 0, expire_at = 0;
     char numbuf[32];
-    char *nv = NULL;
     int n;
     if (ok) *ok = 0;
     if (!db || !key || !*key) return 0;
@@ -649,16 +669,17 @@ int64_t superdb_incr(superdb_t *db, const char *key, int64_t by, int *ok) {
     }
     cur += by;
     n = snprintf(numbuf, sizeof numbuf, "%" PRId64, cur);
-    nv = (char*)malloc(n > 0 ? (size_t)n : 1);
-    if (!nv) { sdb_set_err(db, "out of memory"); sdb_unlock(db); return 0; }
-    if (n > 0) memcpy(nv, numbuf, (size_t)n);
-    if (write_locked(db, SDB_OP_SET, expire_at, key, klen, nv,
-                     (size_t)(n > 0 ? n : 0)) != 0) {
-        free(nv);
+    if (n < 0 || (size_t)n >= sizeof numbuf) {
+        sdb_set_err(db, "value formatting failed");
         sdb_unlock(db);
         return 0;
     }
-    free(nv);
+    /* Pass the stack buffer directly; apply copies it, avoiding an extra malloc. */
+    if (write_locked(db, SDB_OP_SET, expire_at, key, klen, numbuf,
+                     (size_t)n) != 0) {
+        sdb_unlock(db);
+        return 0;
+    }
     sdb_maybe_compact_locked(db);
     sdb_unlock(db);
     if (ok) *ok = 1;
@@ -822,15 +843,17 @@ uint64_t superdb_scan(superdb_t *db, uint64_t cursor, const char *pattern,
 static int64_t push_common(superdb_t *db, const char *key, unsigned op,
                            const void *val, size_t vlen) {
     size_t klen;
+    uint64_t h;
     sdb_entry_t *e;
     int64_t n = SUPERDB_ERR;
     if (!db || !key_ok(key) || (vlen && !val) || vlen > SDB_MAX_VAL) return SUPERDB_ERR;
     klen = strlen(key);
+    h = sdb_hash_len(key, klen);   /* compute hash once */
     sdb_lock(db);
-    e = live_locked(db, key, klen, sdb_hash_len(key, klen));
+    e = live_locked(db, key, klen, h);
     if (e && e->type != SDB_T_LIST) { sdb_unlock(db); return wrongtype(db); }
     if (write_locked(db, op, e ? e->expire_at : 0, key, klen, val, vlen) == 0) {
-        e = sdb_lookup_h_locked(db, key, klen, sdb_hash_len(key, klen));
+        e = sdb_lookup_h_locked(db, key, klen, h);
         n = e ? (int64_t)((sdb_list_t*)e->coll)->len : 0;
     }
     sdb_maybe_compact_locked(db);

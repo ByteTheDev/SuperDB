@@ -33,7 +33,7 @@ int sdb_write_rec(FILE *w, unsigned op, int64_t expire_at,
     unsigned char f[17];
     unsigned char hdr[4];
     size_t recsz = SDB_REC_HDR_LEN + (size_t)klen + vlen;
-    sdb_crc_init();
+    sdb_crc_init(); /* crc table init is guarded (idempotent); safe to call per record */
     rec_header(f, op, expire_at, klen, vlen);
     sdb_put32le(hdr, rec_crc(f, key, klen, val, vlen));
     if (recsz <= SDB_STACK_REC) {
@@ -55,7 +55,7 @@ int sdb_write_rec(FILE *w, unsigned op, int64_t expire_at,
 int sdb_encode_rec(sdb_buf_t *b, unsigned op, int64_t expire_at,
                    const char *key, size_t klen, const void *val, size_t vlen) {
     unsigned char f[17], hdr[4];
-    sdb_crc_init();
+    sdb_crc_init(); /* guarded; idempotent */
     rec_header(f, op, expire_at, klen, vlen);
     sdb_put32le(hdr, rec_crc(f, key, klen, val, vlen));
     if (sdb_buf_put(b, hdr, 4) || sdb_buf_put(b, f, 17)) return -1;
@@ -297,8 +297,9 @@ typedef struct {
 } sdb_rec_t;
 
 static void rec_free(sdb_rec_t *r) {
-    free(r->key); free(r->val);
-    r->key = NULL; r->val = NULL;
+    /* Buffers are owned by the replay arena (see sdb_replay_locked); do not
+     * free individually. Kept as a no-op for call-site compatibility. */
+    if (r) { r->key = NULL; r->val = NULL; }
 }
 
 static int op_is_txn(unsigned op) { return op == SDB_OP_TXN_BEGIN || op == SDB_OP_TXN_COMMIT; }
@@ -308,9 +309,50 @@ static int op_has_val(unsigned op) {
            op == SDB_OP_ZADD || op == SDB_OP_ZREM;
 }
 
+/* Arena chunk allocator for replay buffers (reduces malloc count). */
+typedef struct sdb_arena_chunk {
+    struct sdb_arena_chunk *next;
+    size_t cap, used;
+    unsigned char data[];
+} sdb_arena_chunk_t;
+
+typedef struct {
+    sdb_arena_chunk_t *head;
+    sdb_arena_chunk_t *cur;
+} sdb_arena_t;
+
+static void sdb_arena_init(sdb_arena_t *a) { a->head = a->cur = NULL; }
+
+static void *sdb_arena_alloc(sdb_arena_t *a, size_t n) {
+    if (n == 0) return NULL;
+    if (!a->cur || a->cur->used + n > a->cur->cap) {
+        size_t cap = n > (64u * 1024u) ? n : (64u * 1024u);
+        sdb_arena_chunk_t *c = (sdb_arena_chunk_t*)malloc(sizeof *c + cap);
+        if (!c) return NULL;
+        c->next = NULL; c->cap = cap; c->used = 0;
+        if (a->cur) a->cur->next = c; else a->head = c;
+        a->cur = c;
+    }
+    {
+        void *p = a->cur->data + a->cur->used;
+        a->cur->used += n;
+        return p;
+    }
+}
+
+static void sdb_arena_free(sdb_arena_t *a) {
+    sdb_arena_chunk_t *c = a->head;
+    while (c) {
+        sdb_arena_chunk_t *nx = c->next;
+        free(c);
+        c = nx;
+    }
+    a->head = a->cur = NULL;
+}
+
 /* Reads one record at the current position. 1 = valid record, 0 = EOF,
- * torn, or corrupt (the caller stops there). */
-static int read_rec(FILE *f, sdb_rec_t *r, size_t *reclen, int legacy) {
+ * torn, or corrupt (the caller stops there). Buffers are arena-allocated. */
+static int read_rec(FILE *f, sdb_rec_t *r, size_t *reclen, int legacy, sdb_arena_t *arena) {
     unsigned char hdr[SDB_REC_HDR_LEN];
     uint32_t crc_want, klen, vlen;
     r->key = NULL; r->val = NULL;
@@ -331,20 +373,20 @@ static int read_rec(FILE *f, sdb_rec_t *r, size_t *reclen, int legacy) {
         if (!op_has_val(r->op) && vlen) return 0;
     }
     if (klen) {
-        r->key = (char*)malloc(klen + 1);
+        r->key = (char*)sdb_arena_alloc(arena, klen + 1);
         if (!r->key) return 0;
-        if (fread(r->key, 1, klen, f) != klen) { rec_free(r); return 0; }
+        if (fread(r->key, 1, klen, f) != klen) { r->key = NULL; return 0; }
         r->key[klen] = '\0';
         if (memchr(r->key, '\0', klen) != NULL) {   /* keys are C strings */
-            rec_free(r); return 0;
+            r->key = NULL; return 0;
         }
     }
     if (vlen) {
-        r->val = (char*)malloc(vlen);
-        if (!r->val) { rec_free(r); return 0; }
-        if (fread(r->val, 1, vlen, f) != vlen) { rec_free(r); return 0; }
+        r->val = (char*)sdb_arena_alloc(arena, vlen);
+        if (!r->val) return 0;
+        if (fread(r->val, 1, vlen, f) != vlen) { r->val = NULL; return 0; }
     }
-    if (rec_crc(hdr + 4, r->key, klen, r->val, vlen) != crc_want) { rec_free(r); return 0; }
+    if (rec_crc(hdr + 4, r->key, klen, r->val, vlen) != crc_want) { r->key = NULL; r->val = NULL; return 0; }
     *reclen = SDB_REC_HDR_LEN + (size_t)klen + vlen;
     return 1;
 }
@@ -354,12 +396,14 @@ int sdb_replay_locked(superdb_t *db, FILE *f, size_t start, size_t *good_out, in
     sdb_rec_t *pend = NULL;
     size_t np = 0, cap = 0, i;
     int in_txn = 0;
-    sdb_crc_init();
-    if (fseek(f, (long)start, SEEK_SET) != 0) return -1;
+    sdb_arena_t arena;
+    sdb_crc_init(); /* guarded; idempotent */
+    sdb_arena_init(&arena);
+    if (fseek(f, (long)start, SEEK_SET) != 0) { sdb_arena_free(&arena); return -1; }
     for (;;) {
         sdb_rec_t r;
         size_t rl = 0;
-        if (!read_rec(f, &r, &rl, legacy)) break;
+        if (!read_rec(f, &r, &rl, legacy, &arena)) break;
         pos += rl;
         if (r.op == SDB_OP_TXN_BEGIN) {
             if (in_txn) break;          /* nested begin: corrupt */
@@ -396,6 +440,7 @@ int sdb_replay_locked(superdb_t *db, FILE *f, size_t start, size_t *good_out, in
     /* An unfinished transaction is dropped: good stays before its begin. */
     for (i = 0; i < np; i++) rec_free(&pend[i]);
     free(pend);
+    sdb_arena_free(&arena);
     *good_out = good;
     return 0;
 }
@@ -454,6 +499,8 @@ int sdb_emit_entry(sdb_buf_t *b, const char *key, size_t klen, const sdb_entry_t
     return -1;
 }
 
+/* NOTE: sdb_snapshot_locked materializes the entire DB into one buffer (b).
+ * Memory bound for very large DBs; streaming would require rework (TODO). */
 int sdb_snapshot_locked(superdb_t *db, sdb_buf_t *b) {
     size_t i;
     int64_t now = sdb_now_ms();
@@ -491,6 +538,9 @@ void sdb_sweep_expired_locked(superdb_t *db) {
 
 /* ---------------- compaction ---------------- */
 
+/* NOTE: write_file materializes the whole snapshot in memory (p/n). This is a
+ * known memory bound for streaming compaction; converting to chunked/streaming
+ * writes is a larger change and is deferred (TODO). */
 static int write_file(const char *path, const unsigned char *p, size_t n) {
     FILE *w = fopen(path, "wb");
     if (!w) return -1;
@@ -622,8 +672,21 @@ int sdb_compact_async_locked(superdb_t *db) {
 }
 
 void sdb_maybe_compact_locked(superdb_t *db) {
-    if (db->replica || db->compacting || db->in_txn || !db->compact_threshold) return;
-    if (db->dead_bytes >= db->compact_threshold) sdb_compact_sync_locked(db);
+    int rc;
+    if (db->replica || db->in_txn || !db->compact_threshold) return;
+    if (db->dead_bytes < db->compact_threshold) return;
+    if (db->compacting) {
+        sdb_unlock(db);
+        sdb_wait_compact(db);
+        sdb_lock(db);
+        if (db->replica || db->in_txn || !db->compact_threshold) return;
+        if (db->dead_bytes < db->compact_threshold) return;
+    }
+    /* Prefer async compaction on the automatic path; fall back to sync if it
+     * cannot be started (including already-running). Explicit COMPACT/SAVE
+     * still use sdb_compact_sync_locked directly. */
+    rc = sdb_compact_async_locked(db);
+    if (rc != 0) sdb_compact_sync_locked(db);
 }
 
 void sdb_wait_compact(superdb_t *db) {

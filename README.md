@@ -107,6 +107,17 @@ ZREVRANGE scores 0 9 WITHSCORES
 Values are **binary-safe** (can contain `\0`, newlines). Keys are C
 strings up to 64 KB (no embedded NUL).
 
+## What's new in 2.2.1
+
+Patch release. No new commands and no file format change.
+
+- Expired keys are removed from memory on read without a durable `DEL`
+  append and `fsync`, so reads no longer pay for a write. Expired records are
+  still discarded on replay and by the startup sweep, and compaction removes
+  them from the log.
+- Fewer allocations in `MSETNX`, `INCR`, and list push paths; key hashes are
+  computed once per call.
+
 ## What's new in 2.2
 
 **Speed** (same durability guarantees):

@@ -302,7 +302,7 @@ int main(void) {
     }
 
     /* ---- admin ---- */
-    CHECK(contains(ctx, &s, "INFO", "superdb_version:2.2.0"), "INFO has version");
+    CHECK(contains(ctx, &s, "INFO", "superdb_version:2.2.1"), "INFO has version");
     CHECK(contains(ctx, &s, "INFO", "keys:"), "INFO has keys");
     CHECK(contains(ctx, &s, "INFO", "cmdstat_get:calls="), "INFO has command stats");
     CHECK(contains(ctx, &s, "COMMAND", "*"), "COMMAND lists commands");

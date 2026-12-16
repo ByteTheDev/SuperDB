@@ -132,17 +132,23 @@ static int ht_rehash(sdb_htab_t *t, size_t nb) {
 }
 
 int sdb_ht_put(sdb_htab_t *t, const void *f, size_t fl, const void *v, size_t vl) {
-    sdb_fent_t *e = sdb_ht_find(t, f, fl);
-    if (e) {
-        char *nv = NULL;
-        if (vl) {
-            nv = (char*)malloc(vl);
-            if (!nv) return -1;
-            memcpy(nv, v, vl);
+    /* Compute the hash once and reuse it for both lookup and storage. */
+    uint64_t h = sdb_hash_len((const char*)f, fl);
+    size_t b = (size_t)(h & (uint64_t)(t->nb - 1));
+    sdb_fent_t *e = t->b[b];
+    while (e) {
+        if (e->h == h && e->fl == fl && memcmp(e->f, f, fl) == 0) {
+            char *nv = NULL;
+            if (vl) {
+                nv = (char*)malloc(vl);
+                if (!nv) return -1;
+                memcpy(nv, v, vl);
+            }
+            free(e->v);
+            e->v = nv; t->bytes = t->bytes - e->vl + vl; e->vl = vl;
+            return 0;
         }
-        free(e->v);
-        e->v = nv; t->bytes = t->bytes - e->vl + vl; e->vl = vl;
-        return 0;
+        e = e->next;
     }
     e = (sdb_fent_t*)calloc(1, sizeof *e);
     if (!e) return -1;
@@ -156,12 +162,9 @@ int sdb_ht_put(sdb_htab_t *t, const void *f, size_t fl, const void *v, size_t vl
         memcpy(e->v, v, vl);
         e->vl = vl;
     }
-    e->h = sdb_hash_len((const char*)f, fl);
-    {
-        size_t b = (size_t)(e->h & (uint64_t)(t->nb - 1));
-        e->next = t->b[b];
-        t->b[b] = e;
-    }
+    e->h = h;
+    e->next = t->b[b];
+    t->b[b] = e;
     t->count++;
     t->bytes += fl + vl;
     if (t->count > t->nb * 3 / 4) ht_rehash(t, t->nb * 2);

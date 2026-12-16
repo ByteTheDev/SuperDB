@@ -2,6 +2,10 @@
 #include "superdb_store.h"
 #include "superdb_coll.h"
 
+/* TODO: incremental rehash — current implementation rebuilds all buckets in one
+ * pass, which can stall the DB for large tables. Kept as full doubling rehash
+ * for correctness; revisit with a two-table incremental scheme. Load-factor
+ * trigger (count > nbuckets*3/4) lives in sdb_link_locked(). */
 void sdb_rehash(superdb_t *db, size_t want) {
     size_t nb = sdb_pow2(want < 16 ? 16 : want);
     sdb_entry_t **nbk;

@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define SUPERDB_VERSION "2.2.0"
+#define SUPERDB_VERSION "2.2.1"
 
 /* Opaque database handle */
 typedef struct superdb superdb_t;
