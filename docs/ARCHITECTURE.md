@@ -58,6 +58,28 @@ appending while it waits on the disk. Committers whose data is already covered
 by an fsync in flight wait on a condition variable instead of issuing their own.
 `server.c` accumulates a whole read burst's replies, commits once, then sends.
 
+## Pub/Sub
+
+Subscriptions live in the command context (`sdb_ctx_t`), guarded by `ps_mu`.
+The transport gives each session a non-blocking `push` callback
+(`sdb_session_set_push`). PUBLISH runs on the publisher's thread and calls
+`push` for every match. In `server.c` that either hands the bytes to the
+socket with a non-blocking send (when nothing is queued or in flight) or
+appends them to the connection's outbound queue. Only the connection's own
+thread does blocking sends, so replies and messages never reorder. A
+subscribed connection polls with a 5 ms tick to flush its queue.
+Lock order: `exec_mu` -> `ps_mu` -> the connection's `out_mu`. A connection
+calls `sdb_session_unsubscribe_all` before closing its socket; after that no
+publisher can reach it.
+
+## Compaction policy
+
+Auto-compaction starts when dead bytes pass `compact_threshold` **and** are at
+least as large as the live data, so rewrites cost at most about 2x the data
+written. The rewrite runs on a background thread: the lock is held only to
+snapshot the index, and writes made during the rewrite are captured in a
+delta and appended before the atomic rename. `COMPACT` is still synchronous.
+
 ## Ownership rules
 
 - `superdb.h` is the only public header. Everything under `src/core`,

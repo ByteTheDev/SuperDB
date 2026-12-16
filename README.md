@@ -88,11 +88,12 @@ CMake alternative: `cmake -B build && cmake --build build` (see
 | Group | Commands |
 |---|---|
 | Strings | `SET` (`EX`/`PX`/`KEEPTTL`, `NX`/`XX`, `GET`) `SETEX` `PSETEX` `SETNX` `GET` `GETSET` `GETDEL` `GETEX` `MGET` `MSET` `MSETNX` `APPEND` `STRLEN` `GETRANGE` `SETRANGE` `INCR` `INCRBY` `INCRBYFLOAT` `DECR` `DECRBY` `SETBIT` `GETBIT` `BITCOUNT` |
-| Keys | `DEL` `UNLINK` `EXISTS` `KEYS` `SCAN` `TYPE` `RENAME` `EXPIRE` `PEXPIRE` `EXPIREAT` `PERSIST` `TTL` `PTTL` `EXPIRETIME` `PEXPIRETIME` `COPY` `RANDOMKEY` `TOUCH` |
-| Lists | `LPUSH` `RPUSH` `LPUSHX` `RPUSHX` `LPOP` `RPOP` (with count) `LLEN` `LRANGE` `LINDEX` `LSET` `LTRIM` `LREM` `LINSERT` `LMOVE` `RPOPLPUSH` |
-| Hashes | `HSET` `HGET` `HMGET` `HDEL` `HLEN` `HEXISTS` `HKEYS` `HVALS` `HGETALL` `HINCRBY` `HINCRBYFLOAT` `HSETNX` `HMSET` `HSTRLEN` `HSCAN` |
-| Sets | `SADD` `SREM` `SISMEMBER` `SCARD` `SMEMBERS` `SINTER` `SUNION` `SDIFF` `SINTERSTORE` `SUNIONSTORE` `SDIFFSTORE` `SPOP` `SRANDMEMBER` `SMOVE` `SSCAN` |
-| Sorted sets | `ZADD` `ZINCRBY` `ZREM` `ZSCORE` `ZRANK` `ZREVRANK` `ZCARD` `ZCOUNT` `ZRANGE` `ZREVRANGE` `ZRANGEBYSCORE` `ZREVRANGEBYSCORE` `ZPOPMIN` `ZPOPMAX` `ZREMRANGEBYRANK` `ZREMRANGEBYSCORE` `ZMSCORE` `ZUNIONSTORE` `ZINTERSTORE` `ZSCAN` |
+| Keys | `DEL` `UNLINK` `EXISTS` `KEYS` `SCAN` `TYPE` `RENAME` `EXPIRE` `PEXPIRE` `EXPIREAT` (all with `NX`/`XX`/`GT`/`LT`) `PERSIST` `TTL` `PTTL` `EXPIRETIME` `PEXPIRETIME` `COPY` `RANDOMKEY` `TOUCH` |
+| Lists | `LPUSH` `RPUSH` `LPUSHX` `RPUSHX` `LPOP` `RPOP` (with count) `LLEN` `LRANGE` `LINDEX` `LSET` `LTRIM` `LREM` `LINSERT` `LMOVE` `RPOPLPUSH` `LPOS` |
+| Hashes | `HSET` `HGET` `HMGET` `HDEL` `HLEN` `HEXISTS` `HKEYS` `HVALS` `HGETALL` `HINCRBY` `HINCRBYFLOAT` `HSETNX` `HMSET` `HSTRLEN` `HSCAN` `HRANDFIELD` |
+| Sets | `SADD` `SREM` `SISMEMBER` `SCARD` `SMEMBERS` `SINTER` `SUNION` `SDIFF` `SINTERSTORE` `SUNIONSTORE` `SDIFFSTORE` `SPOP` `SRANDMEMBER` `SMOVE` `SSCAN` `SMISMEMBER` `SINTERCARD` |
+| Sorted sets | `ZADD` `ZINCRBY` `ZREM` `ZSCORE` `ZRANK` `ZREVRANK` `ZCARD` `ZCOUNT` `ZRANGE` `ZREVRANGE` `ZRANGEBYSCORE` `ZREVRANGEBYSCORE` `ZPOPMIN` `ZPOPMAX` `ZREMRANGEBYRANK` `ZREMRANGEBYSCORE` `ZMSCORE` `ZUNIONSTORE` `ZINTERSTORE` `ZSCAN` `ZRANDMEMBER` |
+| Pub/Sub | `SUBSCRIBE` `PSUBSCRIBE` `UNSUBSCRIBE` `PUNSUBSCRIBE` `PUBLISH` `PUBSUB` |
 | Transactions | `MULTI` `EXEC` `DISCARD` |
 | Server | `PING` `ECHO` `AUTH` `CLIENT` `SELECT` `TIME` `INFO` `SLOWLOG` `DBSIZE` `FLUSHALL` `COMPACT` `BGREWRITEAOF` `BACKUP` `QUIT` `SHUTDOWN` |
 
@@ -106,6 +107,49 @@ ZREVRANGE scores 0 9 WITHSCORES
 
 Values are **binary-safe** (can contain `\0`, newlines). Keys are C
 strings up to 64 KB (no embedded NUL).
+
+## What's new (unreleased)
+
+**Speed:**
+
+- **Auto-compaction is back in the background, and much rarer.** It had become
+  a synchronous rewrite under the db lock every time 4 MB of garbage piled up,
+  so a big database rewrote all its live data over and over and stalled every
+  client while doing it. It now runs on a background thread, and only once the
+  garbage is at least as large as the live data (write amplification <= ~2x).
+  Durable pipelined SET with overwrites: **~200k -> ~540k ops/s**; mixed 80/20:
+  **~430k -> ~800k ops/s**; p99 latency roughly halved.
+- **Zero-copy GET.** Values go straight from the index into the reply buffer
+  (new `superdb_get_into()` API). Pipelined GET: **~1.05M -> ~1.4M ops/s**.
+- Reply headers are formatted by hand (no `snprintf` per reply), the RESP parser
+  scans each request once, connections `recv` straight into their buffer, index
+  entries hold their key inline (one `malloc` per new key), and overwriting a
+  string resizes it in place.
+
+(4-core cloud VM, `bench/bench_net`, 4 clients x 100-deep pipelines, 100-byte
+values, `--fsync always`. Numbers vary run to run; compare on your own box.)
+
+**Pub/Sub**, wire-compatible with Redis, so existing client libraries work:
+
+```
+SUBSCRIBE news            # in one connection
+PSUBSCRIBE user:*         # glob patterns
+PUBLISH news "hello"      # in another: -> (integer) receivers
+PUBSUB NUMSUB news
+```
+
+A publisher never waits on a slow subscriber (messages queue per connection;
+one that falls 32 MB behind is disconnected). Messages are fire-and-forget:
+not persisted, not replicated.
+
+**Commands:** `LPOS`, `SMISMEMBER`, `SINTERCARD`, `HRANDFIELD`, `ZRANDMEMBER`,
+and the Redis 7 `NX`/`XX`/`GT`/`LT` conditions on `EXPIRE`/`PEXPIRE`/`EXPIREAT`.
+
+**Fixed:** values between 8 MB and the documented 64 MB limit could not be sent
+over the network (the server dropped the connection). The server now also
+ignores `SIGPIPE`.
+
+Ideas for what comes next: [`docs/ROADMAP.md`](docs/ROADMAP.md).
 
 ## What's new in 2.2
 
@@ -178,9 +222,10 @@ binary safety.
 - **Read:** hash lookup; lazy expiry check.
 - **Open:** replay log, verify CRC per record, **truncate torn tail**
   (crash mid-write is recovered automatically — verified by test).
-- **Compaction:** when dead bytes > threshold (default 4 MB), rewrite
-  only live keys to `data.sdb.tmp` + atomic `rename`. Also on demand
-  via `COMPACT`.
+- **Compaction:** when dead bytes pass the threshold (default 4 MB) *and*
+  outweigh the live data, a background thread rewrites only live keys to
+  `data.sdb.tmp` + atomic `rename` (writes keep flowing meanwhile). Also on
+  demand via `COMPACT`.
 - **Expiry:** absolute ms timestamp per key, persisted in the log.
   Lazy on read + swept on compact/load.
 - **Threading:** library is mutex-guarded; the server runs one thread per
@@ -246,7 +291,7 @@ bench/                  bench_sdb, bench_sqlite, probe_fsync
 examples/               example (embed), batch (group commit), demo.sdbc (script)
 editors/vscode-superdb/ VS Code extension (.sdb inspector, .sdbc grammar)
 tools/                  OS installers (install.sh/.bat) + .sdb association files
-docs/                   ARCHITECTURE.md, PROTOCOL.md, CLI.md, VSCODE.md
+docs/                   ARCHITECTURE.md, PROTOCOL.md, CLI.md, VSCODE.md, ROADMAP.md
 ```
 See `docs/ARCHITECTURE.md` for the module map and ownership rules,
 `docs/PROTOCOL.md` for the wire spec, `CONTRIBUTING.md` for workflow.
@@ -256,6 +301,7 @@ See `docs/ARCHITECTURE.md` for the module map and ownership rules,
 - Keys: ≤ 64 KB, no NUL bytes. Values: ≤ 64 MB, arbitrary bytes.
 - Single file per DB. No secondary indexes. Transactions have no rollback;
   replication is one-way, primary to read-only replica.
+- Pub/Sub messages live only in memory: not written to the log, not replicated.
 - Up to 256 concurrent clients by default (`--max-clients`), localhost-oriented.
   Bind `--host 0.0.0.0` only with `--requirepass` and a firewall you trust.
 
