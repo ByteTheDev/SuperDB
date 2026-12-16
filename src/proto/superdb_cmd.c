@@ -371,16 +371,19 @@ static void h_setnx(call_t *c) {
     else sb_int(c->out, rc);
 }
 
+/* superdb_get_into callback: the value lands directly in the reply buffer. */
+static void *reply_slot(void *ud, size_t n) {
+    char *p = sb_bulk_begin((sbuf_t*)ud, n);
+    return p ? (void*)p : NULL;
+}
+
 static void h_get(call_t *c) {
     const char *k = karg(c, 1);
-    void *v = NULL;
-    size_t n = 0;
     int rc;
     if (!k) { key_err(c); return; }
-    rc = superdb_get_ex(c->ctx->db, k, &v, &n);
-    if (rc == 1) { sb_bulk(c->out, v, n); superdb_free(v); }
-    else if (rc == 0) sb_nil(c->out);
-    else err_rc(c, rc);
+    rc = superdb_get_into(c->ctx->db, k, reply_slot, c->out, NULL);
+    if (rc == 0) sb_nil(c->out);
+    else if (rc != 1) err_rc(c, rc);
 }
 
 static void h_getset(call_t *c) {

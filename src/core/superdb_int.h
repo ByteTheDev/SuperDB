@@ -19,7 +19,7 @@
 #define SDB_T_ZSET   5
 
 typedef struct sdb_entry {
-    char *key;
+    char *key;          /* points just past the entry (one allocation) */
     size_t klen;        /* cached strlen(key) */
     uint64_t hash;      /* cached FNV-1a(key) */
     int64_t expire_at;  /* 0 = none */

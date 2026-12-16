@@ -52,10 +52,12 @@ int sdb_remove_h_locked(superdb_t *db, const char *key, size_t klen,
 
 sdb_entry_t *sdb_entry_new(unsigned char type, const char *key, size_t klen,
                            uint64_t h, int64_t expire_at) {
-    sdb_entry_t *e = (sdb_entry_t*)calloc(1, sizeof *e);
+    /* entry and key share one allocation: one malloc per new key, and the
+     * key bytes sit next to the hash/len the lookup checks first */
+    sdb_entry_t *e = (sdb_entry_t*)malloc(sizeof *e + klen + 1);
     if (!e) return NULL;
-    e->key = (char*)malloc(klen + 1);
-    if (!e->key) { free(e); return NULL; }
+    memset(e, 0, sizeof *e);
+    e->key = (char*)(e + 1);
     memcpy(e->key, key, klen);
     e->key[klen] = '\0';
     e->klen = klen;
@@ -69,7 +71,7 @@ sdb_entry_t *sdb_entry_new(unsigned char type, const char *key, size_t klen,
     } else if (type == SDB_T_ZSET) {
         e->coll = sdb_zset_new();
     }
-    if (type != SDB_T_STRING && !e->coll) { free(e->key); free(e); return NULL; }
+    if (type != SDB_T_STRING && !e->coll) { free(e); return NULL; }
     return e;
 }
 
@@ -95,8 +97,7 @@ void sdb_entry_reset_value(sdb_entry_t *e) {
 void sdb_free_entry(sdb_entry_t *e) {
     if (!e) return;
     sdb_entry_reset_value(e);
-    free(e->key);
-    free(e);
+    free(e);    /* the key lives in the same block */
 }
 
 size_t sdb_entry_bytes(const sdb_entry_t *e) {

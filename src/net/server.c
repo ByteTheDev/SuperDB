@@ -23,6 +23,7 @@
 
 #define CLIENT_BUF_MAX (8u * 1024u * 1024u)
 #define DEFAULT_MAX_CLIENTS 256
+#define RECV_CHUNK (16u * 1024u)
 
 typedef struct conn {
     sdb_sock_t fd;
@@ -131,21 +132,22 @@ static void conn_main(void *arg) {
     char *buf = NULL;
     size_t len = 0, off = 0, cap = 0;
     for (;;) {
-        char tmp[16384];
-        long n = sdb_net_recv(c->fd, tmp, sizeof tmp);
+        long n;
         int close_now = 0;
-        if (n <= 0) break;
-        if (len + (size_t)n > cap) {
-            size_t nc = cap ? cap : 4096;
+        /* recv straight into the connection buffer (no bounce copy); keep at
+         * least RECV_CHUNK bytes free so one call can take a full burst */
+        if (cap - len < RECV_CHUNK) {
+            size_t nc = cap ? cap : RECV_CHUNK * 2;
             char *nb;
-            while (nc < len + (size_t)n) nc *= 2;
+            while (nc - len < RECV_CHUNK) nc *= 2;
             if (nc > CLIENT_BUF_MAX) break;
             nb = (char*)realloc(buf, nc);
             if (!nb) break;
             buf = nb;
             cap = nc;
         }
-        memcpy(buf + len, tmp, (size_t)n);
+        n = sdb_net_recv(c->fd, buf + len, cap - len);
+        if (n <= 0) break;
         len += (size_t)n;
         close_now = drain(c, &buf, &len, &off, &cap);
         if (close_now) break;

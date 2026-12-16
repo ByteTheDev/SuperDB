@@ -84,6 +84,13 @@ void *superdb_get(superdb_t *db, const char *key, size_t *out_len);
 char *superdb_get_str(superdb_t *db, const char *key);
 /* 1 = found (*out malloc'd), 0 = missing, SUPERDB_WRONGTYPE = not a string. */
 int superdb_get_ex(superdb_t *db, const char *key, void **out, size_t *out_len);
+/* Zero-copy read: calls alloc(ud, n) under the db lock for the destination of
+ * the n value bytes, copies them there, and returns 1. Lets a caller write a
+ * value straight into its own buffer (a network reply, an arena) with no
+ * intermediate malloc. alloc must not call back into the db. Returns 0 missing,
+ * SUPERDB_WRONGTYPE, or SUPERDB_ERR if alloc returned NULL. */
+int superdb_get_into(superdb_t *db, const char *key,
+                     void *(*alloc)(void *ud, size_t n), void *ud, size_t *out_len);
 
 int superdb_setnx(superdb_t *db, const char *key, const void *val, size_t vlen); /* 1=set 0=exists */
 /* Sets the new value (clears TTL). *old = malloc'd previous value, or NULL if

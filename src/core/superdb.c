@@ -418,6 +418,27 @@ int superdb_get_ex(superdb_t *db, const char *key, void **out, size_t *out_len) 
     return rc;
 }
 
+int superdb_get_into(superdb_t *db, const char *key,
+                     void *(*alloc)(void *ud, size_t n), void *ud, size_t *out_len) {
+    sdb_entry_t *e;
+    size_t klen;
+    void *dst;
+    if (out_len) *out_len = 0;
+    if (!db || !key || !alloc) return 0;
+    klen = strlen(key);
+    sdb_lock(db);
+    e = live_locked(db, key, klen, sdb_hash_len(key, klen));
+    if (!e) { db->misses++; sdb_unlock(db); return 0; }
+    db->hits++;
+    if (e->type != SDB_T_STRING) { sdb_unlock(db); return wrongtype(db); }
+    dst = alloc(ud, e->vlen);
+    if (!dst) { sdb_set_err(db, "out of memory"); sdb_unlock(db); return SUPERDB_ERR; }
+    if (e->vlen) memcpy(dst, e->val, e->vlen);
+    if (out_len) *out_len = e->vlen;
+    sdb_unlock(db);
+    return 1;
+}
+
 void *superdb_get(superdb_t *db, const char *key, size_t *out_len) {
     void *v = NULL;
     size_t n = 0;
@@ -585,18 +606,22 @@ int superdb_rename(superdb_t *db, const char *src, const char *dst) {
         sdb_append_locked(db, SDB_OP_DEL, 0, src, sl, NULL, 0);
         db->dead_bytes += sdb_entry_bytes(x);
         {
-            char *nk = (char*)malloc(dl + 1);
-            if (!nk) {
+            /* the key is stored inline after the entry: move the value into a
+             * fresh entry block that carries the new name */
+            sdb_entry_t *nx = (sdb_entry_t*)malloc(sizeof *nx + dl + 1);
+            if (!nx) {
                 /* out of memory: put it back under its old name */
                 sdb_link_locked(db, x);
                 rc = SUPERDB_ERR;
             } else {
-                memcpy(nk, dst, dl + 1);
-                free(x->key);
-                x->key = nk;
-                x->klen = dl;
-                x->hash = hd;
-                sdb_link_locked(db, x);
+                *nx = *x;
+                nx->key = (char*)(nx + 1);
+                memcpy(nx->key, dst, dl + 1);
+                nx->klen = dl;
+                nx->hash = hd;
+                nx->next = NULL;
+                free(x);    /* value/collection now owned by nx */
+                sdb_link_locked(db, nx);
             }
         }
     }
