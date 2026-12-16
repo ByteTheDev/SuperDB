@@ -75,6 +75,8 @@ gcc %CFLAGS% tests\test_ext.c %CMDOBJ% %NETOBJ% %CORE% -o tests\test_ext.exe -lw
 if errorlevel 1 exit /b 1
 gcc %CFLAGS% tests\test_fuzz.c %CMDOBJ% %NETOBJ% %CORE% -o tests\test_fuzz.exe -lws2_32
 if errorlevel 1 exit /b 1
+gcc %CFLAGS% tests\test_parallel.c %CMDOBJ% %NETOBJ% %CORE% -o tests\test_parallel.exe -lws2_32
+if errorlevel 1 exit /b 1
 
 tests\test_basic.exe
 if errorlevel 1 exit /b 1
@@ -99,6 +101,8 @@ if errorlevel 1 exit /b 1
 tests\test_ext.exe
 if errorlevel 1 exit /b 1
 tests\test_fuzz.exe
+if errorlevel 1 exit /b 1
+tests\test_parallel.exe
 if errorlevel 1 exit /b 1
 
 REM --- superdb project-tool roundtrip (offline, no server) ---

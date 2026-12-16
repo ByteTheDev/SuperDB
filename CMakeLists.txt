@@ -76,7 +76,7 @@ foreach(t basic batch types zset txn compact repl group)
 endforeach()
 
 # command layer: needs the command dispatcher and the networking/replica modules
-foreach(t cmd fuzz ext)
+foreach(t cmd fuzz ext parallel)
   add_executable(test_${t} tests/test_${t}.c)
   target_include_directories(test_${t} PRIVATE include src src/core src/proto src/net)
   target_link_libraries(test_${t} PRIVATE superdb_proto superdb Threads::Threads)

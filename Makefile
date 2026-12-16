@@ -61,7 +61,8 @@ LIB_STATIC := lib/libsuperdb.a
 TESTS := tests/test_basic$(EXE) tests/test_batch$(EXE) tests/test_resp$(EXE) \
          tests/test_types$(EXE) tests/test_txn$(EXE) tests/test_cmd$(EXE) \
          tests/test_compact$(EXE) tests/test_repl$(EXE) tests/test_fuzz$(EXE) \
-         tests/test_zset$(EXE) tests/test_group$(EXE) tests/test_ext$(EXE)
+         tests/test_zset$(EXE) tests/test_group$(EXE) tests/test_ext$(EXE) \
+         tests/test_parallel$(EXE)
 BENCH_SDB := bench/bench_sdb$(EXE)
 BENCH_NET := bench/bench_net$(EXE)
 EXAMPLES := examples/example$(EXE) examples/batch$(EXE)
@@ -128,6 +129,9 @@ tests/test_ext$(EXE): tests/test_ext.c $(CMD_TEST_OBJS)
 tests/test_fuzz$(EXE): tests/test_fuzz.c $(CMD_TEST_OBJS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@ $(LDFLAGS) $(LDLIBS)
 
+tests/test_parallel$(EXE): tests/test_parallel.c $(CMD_TEST_OBJS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@ $(LDFLAGS) $(LDLIBS)
+
 test check: $(BIN_SERVER) $(BIN_CLI) $(BIN_TOOL) $(TESTS)
 	./tests/test_basic$(EXE)
 	./tests/test_batch$(EXE)
@@ -141,6 +145,7 @@ test check: $(BIN_SERVER) $(BIN_CLI) $(BIN_TOOL) $(TESTS)
 	./tests/test_repl$(EXE)
 	./tests/test_cmd$(EXE)
 	./tests/test_fuzz$(EXE)
+	./tests/test_parallel$(EXE)
 	sh tests/test_tool.sh
 
 # --- benchmarks & examples ---

@@ -17,13 +17,24 @@ typedef struct sdb_ctx sdb_ctx_t;
 /* A request queued by MULTI. Owns its argv arrays. */
 typedef struct { char **argv; size_t *arglen; int argc; } sdb_queued_t;
 
+/* Out-of-band delivery for Pub/Sub. The transport installs one per connection;
+ * PUBLISH calls it from another connection's thread with the ready-to-send
+ * RESP bytes. It must not block on the network and must not call back into
+ * the command layer. */
+typedef void (*sdb_push_fn)(void *ud, const void *data, size_t n);
+
 typedef struct sdb_session {
+    sdb_ctx_t *ctx;
     int authed;                 /* passed AUTH (or no password is configured) */
     int in_multi;               /* between MULTI and EXEC/DISCARD */
     sdb_queued_t *q;
     size_t nq, qcap;
     uint64_t id;                /* CLIENT ID */
     char name[64];              /* CLIENT SETNAME */
+    sdb_push_fn push;           /* NULL = this connection cannot subscribe */
+    void *push_ud;
+    size_t nsubs;               /* channels + patterns subscribed (under ctx's pubsub lock) */
+    int rslot;                  /* reader slot for parallel reads, -1 = none */
 } sdb_session_t;
 
 /* password: NULL = no authentication. slowlog_us: log commands slower than
@@ -39,7 +50,15 @@ void        sdb_ctx_conn_opened(sdb_ctx_t *ctx);
 void        sdb_ctx_conn_closed(sdb_ctx_t *ctx);
 
 void sdb_session_init(sdb_session_t *s, sdb_ctx_t *ctx);
-void sdb_session_free(sdb_session_t *s);
+void sdb_session_free(sdb_session_t *s);   /* also drops its subscriptions */
+/* Enables SUBSCRIBE/PSUBSCRIBE on this session. */
+void sdb_session_set_push(sdb_session_t *s, sdb_push_fn fn, void *ud);
+/* 1 while subscribed to anything (the connection is in Pub/Sub mode).
+ * Call from the thread that runs this session's commands. */
+int  sdb_session_subscribed(sdb_session_t *s);
+/* Drops every subscription. Call before the transport behind push goes away:
+ * once it returns, no publisher will call push for this session again. */
+void sdb_session_unsubscribe_all(sdb_session_t *s);
 
 /* Executes one request and appends exactly one reply to out (EXEC appends an
  * array). *quit: 0 = keep going, 1 = close this connection, 2 = shut down.

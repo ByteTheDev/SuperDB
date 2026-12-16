@@ -171,6 +171,18 @@ int sdb_apply_locked(superdb_t *db, unsigned op, int64_t expire_at,
     switch (op) {
     case SDB_OP_SET: {
         char *nv = NULL;
+        if (e && e->type == SDB_T_STRING && e->val && vlen) {
+            /* overwrite of a string: resize its buffer in place (often no
+             * malloc/free pair at all) */
+            db->dead_bytes += sdb_entry_bytes(e);
+            nv = (char*)realloc(e->val, vlen);
+            if (!nv) return -1;
+            memcpy(nv, val, vlen);
+            e->val = nv;
+            e->vlen = vlen;
+            e->expire_at = expire_at;
+            return 0;
+        }
         if (vlen) {
             nv = (char*)malloc(vlen);
             if (!nv) return -1;
@@ -621,9 +633,18 @@ int sdb_compact_async_locked(superdb_t *db) {
     return 0;
 }
 
+/* Auto-compaction policy. A rewrite costs about as much as the live data, so
+ * waiting until the garbage is at least as large as the live data (and past
+ * compact_threshold) bounds write amplification to ~2x, however big the
+ * database grows. The rewrite runs on a background thread: the lock is only
+ * held to snapshot the index, not for the file write and fsync. */
 void sdb_maybe_compact_locked(superdb_t *db) {
+    size_t live;
     if (db->replica || db->compacting || db->in_txn || !db->compact_threshold) return;
-    if (db->dead_bytes >= db->compact_threshold) sdb_compact_sync_locked(db);
+    if (db->dead_bytes < db->compact_threshold) return;
+    live = db->log_size > db->dead_bytes ? db->log_size - db->dead_bytes : 0;
+    if (db->dead_bytes < live) return;
+    if (sdb_compact_async_locked(db) < 0) sdb_compact_sync_locked(db);
 }
 
 void sdb_wait_compact(superdb_t *db) {

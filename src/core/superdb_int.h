@@ -19,7 +19,7 @@
 #define SDB_T_ZSET   5
 
 typedef struct sdb_entry {
-    char *key;
+    char *key;          /* points just past the entry (one allocation) */
     size_t klen;        /* cached strlen(key) */
     uint64_t hash;      /* cached FNV-1a(key) */
     int64_t expire_at;  /* 0 = none */
@@ -53,7 +53,8 @@ struct superdb {
     uint64_t rng;           /* splitmix state for gen ids */
     size_t replay_off;      /* replica: offset up to which records are applied */
     /* stats */
-    uint64_t hits, misses, expired_keys, compactions;
+    uint64_t hits, misses;    /* bumped by concurrent readers: sdb_atomic_add64 */
+    uint64_t expired_keys, compactions;
     /* background compaction: delta captures writes made during a rewrite */
     int compacting;
     int cthread_valid;
@@ -61,12 +62,22 @@ struct superdb {
     sdb_buf_t delta;
     int delta_on;
     size_t dead_at_snap;
+    /* Locking. Writers (anything that changes the index or the log) hold rw
+     * exclusively AND lock: sdb_lock()/sdb_unlock(). Pure readers hold rw
+     * shared and nothing else: sdb_rlock()/sdb_runlock(), so reads run in
+     * parallel. Group commit (superdb_commit) takes only lock, because it
+     * waits on sync_cv, which needs a mutex; everything it touches (log
+     * handle, commit counters) is changed only under lock. errmsg is written
+     * only under lock. Order: rw before lock. */
+    sdb_rwlock_t rw;
     sdb_mutex_t lock;
     char errmsg[256];
 };
 
-static inline void sdb_lock(superdb_t *db)   { sdb_mutex_lock(&db->lock); }
-static inline void sdb_unlock(superdb_t *db) { sdb_mutex_unlock(&db->lock); }
+static inline void sdb_lock(superdb_t *db)    { sdb_rwlock_wr(&db->rw); sdb_mutex_lock(&db->lock); }
+static inline void sdb_unlock(superdb_t *db)  { sdb_mutex_unlock(&db->lock); sdb_rwlock_wrunlock(&db->rw); }
+static inline void sdb_rlock(superdb_t *db)   { sdb_rwlock_rd(&db->rw); }
+static inline void sdb_runlock(superdb_t *db) { sdb_rwlock_rdunlock(&db->rw); }
 
 void sdb_set_err(superdb_t *db, const char *m);
 

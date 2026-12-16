@@ -71,6 +71,18 @@ static int expectv(sdb_ctx_t *ctx, sdb_session_t *s, const char *line, const cha
     return ok;
 }
 
+/* Pub/Sub test transport: pushed messages pile up in a buffer. */
+static void push_collect(void *ud, const void *data, size_t n) {
+    sb_append((sbuf_t*)ud, data, n);
+}
+
+static int pushed_is(sbuf_t *b, const char *want) {
+    int ok = b->len == strlen(want) && memcmp(b->data, want, b->len) == 0;
+    if (!ok) printf("  pushed: %.*s\n  want: %s\n", (int)b->len, b->data ? b->data : "", want);
+    b->len = 0;
+    return ok;
+}
+
 #define TXN_ROUNDS 300
 
 typedef struct { sdb_ctx_t *ctx; int bad; } hammer_t;
@@ -356,6 +368,80 @@ int main(void) {
         superdb_close(bk);
         remove("test_cmd_backup.sdb");
     }
+
+    /* ---- Pub/Sub ---- */
+    {
+        sdb_session_t sub, pub;
+        sbuf_t inbox;
+        sb_init(&inbox);
+        sdb_session_init(&sub, ctx);
+        sdb_session_init(&pub, ctx);
+        CHECK(contains(ctx, &pub, "SUBSCRIBE ch", "-ERR Pub/Sub is not available"), "SUBSCRIBE needs a push transport");
+        sdb_session_set_push(&sub, push_collect, &inbox);
+        CHECK(expectv(ctx, &sub, "SUBSCRIBE news sport",
+                      "*3\r\n$9\r\nsubscribe\r\n$4\r\nnews\r\n:1\r\n*3\r\n$9\r\nsubscribe\r\n$5\r\nsport\r\n:2\r\n"), "SUBSCRIBE");
+        CHECK(expectv(ctx, &sub, "PSUBSCRIBE n*", "*3\r\n$10\r\npsubscribe\r\n$2\r\nn*\r\n:3\r\n"), "PSUBSCRIBE");
+        CHECK(sdb_session_subscribed(&sub) == 1, "session is in Pub/Sub mode");
+        CHECK(contains(ctx, &sub, "GET k2", "-ERR Can't execute 'get'"), "only Pub/Sub commands while subscribed");
+        CHECK(expectv(ctx, &sub, "PING", "*2\r\n$4\r\npong\r\n$0\r\n\r\n"), "PING in Pub/Sub mode");
+        CHECK(expectv(ctx, &pub, "PUBLISH news hi", ":2\r\n"), "PUBLISH reaches channel and pattern");
+        CHECK(pushed_is(&inbox, "*3\r\n$7\r\nmessage\r\n$4\r\nnews\r\n$2\r\nhi\r\n"
+                                "*4\r\n$8\r\npmessage\r\n$2\r\nn*\r\n$4\r\nnews\r\n$2\r\nhi\r\n"), "message and pmessage delivered");
+        CHECK(expectv(ctx, &pub, "PUBLISH other x", ":0\r\n"), "PUBLISH with no subscribers");
+        CHECK(pushed_is(&inbox, ""), "nothing delivered for other channels");
+        CHECK(expectv(ctx, &pub, "PUBSUB CHANNELS", "*2\r\n$4\r\nnews\r\n$5\r\nsport\r\n"), "PUBSUB CHANNELS");
+        CHECK(expectv(ctx, &pub, "PUBSUB CHANNELS s*", "*1\r\n$5\r\nsport\r\n"), "PUBSUB CHANNELS pattern");
+        CHECK(expectv(ctx, &pub, "PUBSUB NUMSUB news zz", "*4\r\n$4\r\nnews\r\n:1\r\n$2\r\nzz\r\n:0\r\n"), "PUBSUB NUMSUB");
+        CHECK(expectv(ctx, &pub, "PUBSUB NUMPAT", ":1\r\n"), "PUBSUB NUMPAT");
+        CHECK(expectv(ctx, &sub, "UNSUBSCRIBE news", "*3\r\n$11\r\nunsubscribe\r\n$4\r\nnews\r\n:2\r\n"), "UNSUBSCRIBE one");
+        CHECK(expectv(ctx, &sub, "PUNSUBSCRIBE", "*3\r\n$12\r\npunsubscribe\r\n$2\r\nn*\r\n:1\r\n"), "PUNSUBSCRIBE all");
+        CHECK(expectv(ctx, &pub, "PUBLISH news again", ":0\r\n"), "unsubscribed channel gets nothing");
+        CHECK(expectv(ctx, &sub, "UNSUBSCRIBE", "*3\r\n$11\r\nunsubscribe\r\n$5\r\nsport\r\n:0\r\n"), "UNSUBSCRIBE all");
+        CHECK(expectv(ctx, &sub, "UNSUBSCRIBE", "*3\r\n$11\r\nunsubscribe\r\n$-1\r\n:0\r\n"), "UNSUBSCRIBE with nothing left");
+        CHECK(sdb_session_subscribed(&sub) == 0, "back to normal mode");
+        CHECK(expectv(ctx, &sub, "PING", "+PONG\r\n"), "normal commands work again");
+        CHECK(expectv(ctx, &sub, "SUBSCRIBE gone", "*3\r\n$9\r\nsubscribe\r\n$4\r\ngone\r\n:1\r\n"), "resubscribe");
+        sdb_session_free(&sub);           /* drops its subscriptions */
+        CHECK(expectv(ctx, &pub, "PUBLISH gone x", ":0\r\n"), "freed session no longer receives");
+        sdb_session_free(&pub);
+        sb_free(&inbox);
+    }
+
+    /* ---- 2.3 commands ---- */
+    CHECK(expectv(ctx, &s, "SADD ns a b c", ":3\r\n"), "SADD for 2.3 tests");
+    CHECK(expectv(ctx, &s, "SADD nt b c d", ":3\r\n"), "SADD second set");
+    CHECK(expectv(ctx, &s, "SMISMEMBER ns a x c", "*3\r\n:1\r\n:0\r\n:1\r\n"), "SMISMEMBER");
+    CHECK(expectv(ctx, &s, "SMISMEMBER nomissing a", "*1\r\n:0\r\n"), "SMISMEMBER on a missing key");
+    CHECK(expectv(ctx, &s, "SINTERCARD 2 ns nt", ":2\r\n"), "SINTERCARD");
+    CHECK(expectv(ctx, &s, "SINTERCARD 2 ns nt LIMIT 1", ":1\r\n"), "SINTERCARD LIMIT");
+    CHECK(contains(ctx, &s, "SINTERCARD 3 ns nt", "-ERR"), "SINTERCARD numkeys too large");
+    CHECK(expectv(ctx, &s, "RPUSH nl a b c 1 2 3 c c", ":8\r\n"), "RPUSH for LPOS");
+    CHECK(expectv(ctx, &s, "LPOS nl c", ":2\r\n"), "LPOS first match");
+    CHECK(expectv(ctx, &s, "LPOS nl c RANK 2", ":6\r\n"), "LPOS RANK 2");
+    CHECK(expectv(ctx, &s, "LPOS nl c RANK -1", ":7\r\n"), "LPOS negative RANK");
+    CHECK(expectv(ctx, &s, "LPOS nl c COUNT 0", "*3\r\n:2\r\n:6\r\n:7\r\n"), "LPOS COUNT 0 = all");
+    CHECK(expectv(ctx, &s, "LPOS nl c COUNT 2 RANK -1", "*2\r\n:7\r\n:6\r\n"), "LPOS COUNT from the tail");
+    CHECK(expectv(ctx, &s, "LPOS nl c MAXLEN 2", "$-1\r\n"), "LPOS MAXLEN");
+    CHECK(expectv(ctx, &s, "LPOS nl zz COUNT 1", "*0\r\n"), "LPOS no match with COUNT");
+    CHECK(contains(ctx, &s, "LPOS nl c RANK 0", "-ERR RANK"), "LPOS RANK 0 is an error");
+    CHECK(expectv(ctx, &s, "HSET nh f1 v1", ":1\r\n"), "HSET for HRANDFIELD");
+    CHECK(expectv(ctx, &s, "HRANDFIELD nh", "$2\r\nf1\r\n"), "HRANDFIELD single");
+    CHECK(expectv(ctx, &s, "HRANDFIELD nh 5 WITHVALUES", "*2\r\n$2\r\nf1\r\n$2\r\nv1\r\n"), "HRANDFIELD WITHVALUES caps at size");
+    CHECK(expectv(ctx, &s, "HRANDFIELD nh -3", "*3\r\n$2\r\nf1\r\n$2\r\nf1\r\n$2\r\nf1\r\n"), "HRANDFIELD negative count repeats");
+    CHECK(expectv(ctx, &s, "HRANDFIELD nohash", "$-1\r\n"), "HRANDFIELD missing key");
+    CHECK(expectv(ctx, &s, "ZADD nz 1.5 m", ":1\r\n"), "ZADD for ZRANDMEMBER");
+    CHECK(expectv(ctx, &s, "ZRANDMEMBER nz 1 WITHSCORES", "*2\r\n$1\r\nm\r\n$3\r\n1.5\r\n"), "ZRANDMEMBER WITHSCORES");
+    CHECK(expectv(ctx, &s, "ZRANDMEMBER nozset 2", "*0\r\n"), "ZRANDMEMBER missing key");
+    CHECK(expectv(ctx, &s, "SET ek v", "+OK\r\n"), "SET for EXPIRE options");
+    CHECK(expectv(ctx, &s, "EXPIRE ek 100 XX", ":0\r\n"), "EXPIRE XX skips a key without TTL");
+    CHECK(expectv(ctx, &s, "EXPIRE ek 100 NX", ":1\r\n"), "EXPIRE NX sets a first TTL");
+    CHECK(expectv(ctx, &s, "EXPIRE ek 200 NX", ":0\r\n"), "EXPIRE NX skips a key with TTL");
+    CHECK(expectv(ctx, &s, "EXPIRE ek 50 GT", ":0\r\n"), "EXPIRE GT skips a shorter TTL");
+    CHECK(expectv(ctx, &s, "EXPIRE ek 200 GT", ":1\r\n"), "EXPIRE GT extends");
+    CHECK(expectv(ctx, &s, "EXPIRE ek 300 LT", ":0\r\n"), "EXPIRE LT skips a longer TTL");
+    CHECK(expectv(ctx, &s, "PEXPIRE ek 50000 LT", ":1\r\n"), "PEXPIRE LT shortens");
+    CHECK(contains(ctx, &s, "EXPIRE ek 10 SOON", "-ERR"), "EXPIRE bad option");
+    CHECK(expectv(ctx, &s, "EXPIRE nokey 10 NX", ":0\r\n"), "EXPIRE option on a missing key");
 
     /* ---- BGREWRITEAOF / COMPACT ---- */
     r = R(ctx, &s, "BGREWRITEAOF", NULL);

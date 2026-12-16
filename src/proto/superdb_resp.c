@@ -14,40 +14,79 @@ void sb_free(sbuf_t *s) {
     if (s) { free(s->data); s->data = NULL; s->len = 0; s->cap = 0; }
 }
 
+/* Makes room for n more bytes (+ NUL). 0 = ok, -1 = out of memory. */
+static int sb_grow(sbuf_t *s, size_t n) {
+    size_t nc;
+    char *nd;
+    if (s->len + n + 1 <= s->cap) return 0;
+    nc = s->cap ? s->cap * 2 : 256;
+    while (nc < s->len + n + 1) nc *= 2;
+    nd = (char*)realloc(s->data, nc);
+    if (!nd) return -1; /* OOM: reply truncated; caller still sends prefix */
+    s->data = nd;
+    s->cap = nc;
+    return 0;
+}
+
 void sb_append(sbuf_t *s, const void *p, size_t n) {
-    if (s->len + n + 1 > s->cap) {
-        size_t nc = s->cap ? s->cap * 2 : 256;
-        char *nd;
-        while (nc < s->len + n + 1) nc *= 2;
-        nd = (char*)realloc(s->data, nc);
-        if (!nd) return; /* OOM: reply truncated; caller still sends prefix */
-        s->data = nd;
-        s->cap = nc;
-    }
+    if (sb_grow(s, n) != 0) return;
     memcpy(s->data + s->len, p, n);
     s->len += n;
     s->data[s->len] = '\0';
 }
 
+/* Writes "<c><v>\r\n" into b (no snprintf: this is on every reply).
+ * Returns the length. b needs 24 bytes. */
+static size_t fmt_hdr(char *b, char c, uint64_t v, int neg) {
+    char t[24];
+    size_t n = 0, i = 0;
+    do { t[n++] = (char)('0' + (v % 10)); v /= 10; } while (v);
+    b[i++] = c;
+    if (neg) b[i++] = '-';
+    while (n) b[i++] = t[--n];
+    b[i++] = '\r'; b[i++] = '\n';
+    return i;
+}
+
 void sb_str(sbuf_t *s, const char *t) { sb_append(s, t, strlen(t)); }
-void sb_ok(sbuf_t *s) { sb_str(s, "+OK\r\n"); }
+void sb_ok(sbuf_t *s) { sb_append(s, "+OK\r\n", 5); }
 
 void sb_err(sbuf_t *s, const char *m) {
     sb_str(s, "-ERR "); sb_str(s, m); sb_str(s, "\r\n");
 }
 
 void sb_int(sbuf_t *s, int64_t v) {
-    char b[64]; int n = snprintf(b, sizeof b, ":%" PRId64 "\r\n", v);
-    if (n > 0) sb_append(s, b, (size_t)n);
+    char b[32];
+    uint64_t m = v < 0 ? (uint64_t)0 - (uint64_t)v : (uint64_t)v;
+    sb_append(s, b, fmt_hdr(b, ':', m, v < 0));
 }
 
 void sb_bulk(sbuf_t *s, const void *p, size_t n) {
-    char b[64]; int h;
-    if (!p) { sb_str(s, "$-1\r\n"); return; }
-    h = snprintf(b, sizeof b, "$%lu\r\n", (unsigned long)n);
-    if (h > 0) sb_append(s, b, (size_t)h);
-    sb_append(s, p, n);
-    sb_str(s, "\r\n");
+    char b[32];
+    size_t h;
+    char *d;
+    if (!p) { sb_append(s, "$-1\r\n", 5); return; }
+    h = fmt_hdr(b, '$', (uint64_t)n, 0);
+    if (sb_grow(s, h + n + 2) != 0) return;
+    d = s->data + s->len;           /* one reservation, three copies */
+    memcpy(d, b, h);
+    if (n) memcpy(d + h, p, n);
+    d[h + n] = '\r'; d[h + n + 1] = '\n';
+    s->len += h + n + 2;
+    s->data[s->len] = '\0';
+}
+
+char *sb_bulk_begin(sbuf_t *s, size_t n) {
+    char b[32];
+    size_t h = fmt_hdr(b, '$', (uint64_t)n, 0);
+    char *d;
+    if (sb_grow(s, h + n + 2) != 0) return NULL;
+    d = s->data + s->len;
+    memcpy(d, b, h);
+    d[h + n] = '\r'; d[h + n + 1] = '\n';
+    s->len += h + n + 2;
+    s->data[s->len] = '\0';
+    return d + h;
 }
 
 void sb_bulk_str(sbuf_t *s, const char *t) {
@@ -55,12 +94,11 @@ void sb_bulk_str(sbuf_t *s, const char *t) {
     else sb_bulk(s, t, strlen(t));
 }
 
-void sb_nil(sbuf_t *s) { sb_str(s, "$-1\r\n"); }
+void sb_nil(sbuf_t *s) { sb_append(s, "$-1\r\n", 5); }
 
 void sb_array(sbuf_t *s, size_t n) {
-    char b[64];
-    int h = snprintf(b, sizeof b, "*%lu\r\n", (unsigned long)n);
-    if (h > 0) sb_append(s, b, (size_t)h);
+    char b[32];
+    sb_append(s, b, fmt_hdr(b, '*', (uint64_t)n, 0));
 }
 
 void sb_raw_err(sbuf_t *s, const char *m) {
@@ -119,43 +157,61 @@ int sdb_argv_make(const char *const *args, const size_t *lens, int n,
     return 0;
 }
 
+/* Arg offsets remembered by pass 1 for requests up to this many args
+ * (pass 2 then copies without re-scanning). Bigger requests re-scan. */
+#define RESP_FAST_ARGS 32
+
 int sdb_parse_resp(const char *p, size_t len,
                    char ***argv, size_t **arglen,
                    int *argc, size_t *consumed) {
-    const char *end = p + len, *q;
-    size_t pos, data = 0, n;
+    const char *end = p + len;
+    size_t pos, data = 0, n, dg, hdr;
+    size_t off[RESP_FAST_ARGS], sz[RESP_FAST_ARGS];
     long narg, i, v;
     char *blk, *d;
     char **av;
     size_t *al;
 
     if (len < 1 || p[0] != '*') return 0;
-    /* pass 1: validate the whole request without allocating */
-    {
-        const char *eol = memchr(p, '\n', len);
-        size_t dg;
-        if (!eol) return 0;
-        dg = scan_num(p + 1, end, &v);
-        if (!dg || v <= 0 || v > 1024) return -1;
-        narg = v;
-        pos = (size_t)(eol - p) + 1;
+    /* pass 1: validate the whole request without allocating. scan_num stops
+     * on the line's \r or \n, so no separate memchr for the end of line. */
+    dg = scan_num(p + 1, end, &v);
+    if (!dg) {
+        /* incomplete number, or junk: junk is an error only once a newline shows up */
+        if (memchr(p, '\n', len)) return -1;
+        return 0;
     }
+    if (v <= 0 || v > 1024) return -1;
+    narg = v;
+    pos = 1 + dg;
+    if (p[pos] == '\r') { if (pos + 1 >= len) return 0; if (p[pos + 1] != '\n') return -1; pos += 2; }
+    else pos += 1;
+    hdr = pos;
     for (i = 0; i < narg; i++) {
-        const char *eol;
-        size_t dg;
         if (pos >= len) return 0;
         if (p[pos] != '$') return -1;
-        eol = memchr(p + pos, '\n', len - pos);
-        if (!eol) return 0;
         dg = scan_num(p + pos + 1, end, &v);
-        if (!dg || v > 64*1024*1024) return -1;
-        pos = (size_t)(eol - p) + 1;
-        if (len - pos < (size_t)v + 2) return 0;
+        if (!dg) {
+            if (memchr(p + pos, '\n', len - pos)) return -1;
+            return 0;
+        }
+        if (v > 64*1024*1024) return -1;
+        pos += 1 + dg;
+        if (p[pos] == '\r') { if (pos + 1 >= len) return 0; if (p[pos + 1] != '\n') return -1; pos += 2; }
+        else pos += 1;
+        if (len - pos < (size_t)v + 2) {
+            /* "\n"-only framing needs one byte less */
+            if (len - pos < (size_t)v + 1) return 0;
+            if (p[pos + (size_t)v] != '\n') return 0;
+        }
+        if (i < RESP_FAST_ARGS) { off[i] = pos; sz[i] = (size_t)v; }
         pos += (size_t)v;
-        if (!(p[pos] == '\r' && p[pos+1] == '\n')) {
-            if (p[pos] != '\n') return -1;
-            pos += 1;
-        } else pos += 2;
+        if (p[pos] == '\r') {
+            if (pos + 1 >= len) return 0;
+            if (p[pos + 1] != '\n') return -1;
+            pos += 2;
+        } else if (p[pos] == '\n') pos += 1;
+        else return -1;
         data += (size_t)v + 1;
     }
     /* pass 2: one allocation, copy the arguments out */
@@ -165,19 +221,31 @@ int sdb_parse_resp(const char *p, size_t len,
     av = (char**)blk;
     al = (size_t*)(blk + n * sizeof(char*));
     d = blk + n * (sizeof(char*) + sizeof(size_t));
-    q = memchr(p, '\n', len) + 1;
-    for (i = 0; i < narg; i++) {
-        size_t bl;
-        scan_num(q + 1, end, &v);
-        bl = (size_t)v;
-        q = memchr(q, '\n', (size_t)(end - q)) + 1;
-        av[i] = d;
-        al[i] = bl;
-        memcpy(d, q, bl);
-        d[bl] = '\0';
-        d += bl + 1;
-        q += bl;
-        q += (q[0] == '\r') ? 2 : 1;
+    if (n <= RESP_FAST_ARGS) {
+        for (i = 0; i < narg; i++) {
+            size_t bl = sz[i];
+            av[i] = d;
+            al[i] = bl;
+            memcpy(d, p + off[i], bl);
+            d[bl] = '\0';
+            d += bl + 1;
+        }
+    } else {
+        const char *q = p + hdr;
+        for (i = 0; i < narg; i++) {
+            size_t bl;
+            dg = scan_num(q + 1, end, &v);
+            bl = (size_t)v;
+            q += 1 + dg;
+            q += (q[0] == '\r') ? 2 : 1;
+            av[i] = d;
+            al[i] = bl;
+            memcpy(d, q, bl);
+            d[bl] = '\0';
+            d += bl + 1;
+            q += bl;
+            q += (q[0] == '\r') ? 2 : 1;
+        }
     }
     *argv = av; *arglen = al; *argc = (int)narg; *consumed = pos;
     return 1;

@@ -20,6 +20,7 @@
 #  include <netdb.h>
 #  include <unistd.h>
 #  include <errno.h>
+#  include <signal.h>
 #  define SDB_CLOSE close
 #endif
 
@@ -120,6 +121,23 @@ int sdb_net_send_all(sdb_sock_t fd, const void *p, size_t n) {
         sent += (size_t)r;
     }
     return 0;
+}
+
+long sdb_net_try_send(sdb_sock_t fd, const void *p, size_t n) {
+#if defined(_WIN32) || !defined(MSG_DONTWAIT)
+    (void)fd; (void)p; (void)n;
+    return 0;                       /* caller queues; the owner thread sends */
+#else
+    ssize_t r = send(fd, p, n, MSG_DONTWAIT);
+    if (r < 0) return (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) ? 0 : -1;
+    return (long)r;
+#endif
+}
+
+void sdb_net_ignore_sigpipe(void) {
+#ifndef _WIN32
+    signal(SIGPIPE, SIG_IGN);
+#endif
 }
 
 long sdb_net_recv(sdb_sock_t fd, void *p, size_t n) {

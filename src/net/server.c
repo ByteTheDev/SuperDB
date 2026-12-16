@@ -21,14 +21,33 @@
 #  include <netinet/tcp.h>
 #endif
 
-#define CLIENT_BUF_MAX (8u * 1024u * 1024u)
+/* Largest request a client may send: one maximal value (64 MB, the core's
+ * limit) plus room for the command, key and framing. Was 8 MB, which made
+ * values between 8 and 64 MB impossible to SET over the network. */
+#define CLIENT_BUF_MAX (64u * 1024u * 1024u + 1024u * 1024u)
+/* An idle connection gives back an input buffer grown past this. */
+#define CLIENT_BUF_KEEP (1024u * 1024u)
 #define DEFAULT_MAX_CLIENTS 256
+#define RECV_CHUNK (16u * 1024u)
+/* A subscriber that falls this far behind is disconnected (like Redis's
+ * client-output-buffer-limit for pubsub) instead of growing without bound. */
+#define PUBSUB_OUT_MAX (32u * 1024u * 1024u)
+/* How often a subscribed connection flushes queued messages when idle. */
+#define PUBSUB_TICK_MS 5
 
 typedef struct conn {
     sdb_sock_t fd;
     sdb_ctx_t *ctx;
     sdb_session_t sess;
     sdb_thread_t th;
+    /* Outbound queue shared with publishers (Pub/Sub). Only the connection's
+     * own thread does blocking sends; a publisher appends here, or sends
+     * directly without blocking when nothing is queued or in flight, so
+     * messages and replies keep their order. */
+    sdb_mutex_t out_mu;
+    sbuf_t pending;
+    int sending;                /* own thread is inside a blocking send */
+    int dead;                   /* output limit exceeded: connection is closing */
     int done;                   /* set under reg.mu when the thread has finished */
     struct conn *next;
 } conn_t;
@@ -58,9 +77,68 @@ static volatile int g_sync_stop;
  * write other connections made meanwhile): N pipelined writes cost one fsync. */
 #define OUT_FLUSH_AT (256u * 1024u)
 
+/* Sends data (may be empty) after anything already queued for this
+ * connection. Called only from the connection's own thread. 0 = ok. */
+static int conn_send(conn_t *c, const char *data, size_t n) {
+    sbuf_t take;
+    const char *p = data;
+    size_t len = n;
+    int rc = 0;
+    sb_init(&take);
+    sdb_mutex_lock(&c->out_mu);
+    if (c->pending.len) {
+        if (n) sb_append(&c->pending, data, n);
+        take = c->pending;
+        sb_init(&c->pending);
+        p = take.data;
+        len = take.len;
+    }
+    if (!len) { sdb_mutex_unlock(&c->out_mu); return 0; }
+    c->sending = 1;
+    sdb_mutex_unlock(&c->out_mu);
+    for (;;) {
+        rc = sdb_net_send_all(c->fd, p, len);
+        sdb_mutex_lock(&c->out_mu);
+        if (rc != 0 || c->pending.len == 0) {
+            c->sending = 0;
+            sdb_mutex_unlock(&c->out_mu);
+            break;
+        }
+        /* messages queued while we were sending: keep going, in order */
+        sb_free(&take);
+        take = c->pending;
+        sb_init(&c->pending);
+        p = take.data;
+        len = take.len;
+        sdb_mutex_unlock(&c->out_mu);
+    }
+    sb_free(&take);
+    return rc;
+}
+
+/* sdb_push_fn for Pub/Sub: runs on the publisher's thread, never blocks. */
+static void conn_push(void *ud, const void *data, size_t n) {
+    conn_t *c = (conn_t*)ud;
+    sdb_mutex_lock(&c->out_mu);
+    if (!c->dead) {
+        if (c->pending.len + n > PUBSUB_OUT_MAX) {
+            c->dead = 1;
+            sdb_net_shutdown(c->fd);    /* its thread sees EOF and cleans up */
+        } else {
+            long sent = 0;
+            if (!c->sending && c->pending.len == 0) {
+                sent = sdb_net_try_send(c->fd, data, n);
+                if (sent < 0) sent = (long)n;   /* broken socket: its thread will notice */
+            }
+            if ((size_t)sent < n) sb_append(&c->pending, (const char*)data + sent, n - (size_t)sent);
+        }
+    }
+    sdb_mutex_unlock(&c->out_mu);
+}
+
 static int flush_out(conn_t *c, sbuf_t *out) {
     if (g_fsync == FSYNC_ALWAYS) superdb_commit(sdb_ctx_db(c->ctx));
-    if (out->len && sdb_net_send_all(c->fd, out->data, out->len) != 0) return -1;
+    if (conn_send(c, out->data, out->len) != 0) return -1;
     out->len = 0;
     return 0;
 }
@@ -131,26 +209,56 @@ static void conn_main(void *arg) {
     char *buf = NULL;
     size_t len = 0, off = 0, cap = 0;
     for (;;) {
-        char tmp[16384];
-        long n = sdb_net_recv(c->fd, tmp, sizeof tmp);
+        long n;
         int close_now = 0;
-        if (n <= 0) break;
-        if (len + (size_t)n > cap) {
-            size_t nc = cap ? cap : 4096;
-            char *nb;
-            while (nc < len + (size_t)n) nc *= 2;
-            if (nc > CLIENT_BUF_MAX) break;
-            nb = (char*)realloc(buf, nc);
-            if (!nb) break;
-            buf = nb;
-            cap = nc;
+        /* recv straight into the connection buffer (no bounce copy); keep at
+         * least RECV_CHUNK bytes free so one call can take a full burst */
+        if (cap - len < RECV_CHUNK && off > 0) {
+            /* reclaim the bytes of requests already executed */
+            memmove(buf, buf + off, len - off);
+            len -= off;
+            off = 0;
         }
-        memcpy(buf + len, tmp, (size_t)n);
+        if (cap - len < RECV_CHUNK) {
+            size_t nc = cap ? cap : RECV_CHUNK * 2;
+            char *nb;
+            while (nc - len < RECV_CHUNK) nc *= 2;
+            if (nc > CLIENT_BUF_MAX) nc = CLIENT_BUF_MAX;
+            if (nc <= len) break;           /* request larger than any allowed */
+            if (nc != cap) {
+                nb = (char*)realloc(buf, nc);
+                if (!nb) break;
+                buf = nb;
+                cap = nc;
+            }
+        }
+        if (sdb_session_subscribed(&c->sess)) {
+            /* Pub/Sub mode: wake up regularly to flush messages that a
+             * publisher could not hand to the socket without blocking. */
+            int r = sdb_net_poll_readable(c->fd, PUBSUB_TICK_MS);
+            if (r < 0) break;
+            if (r == 0) {
+                if (conn_send(c, NULL, 0) != 0) break;
+                continue;
+            }
+        }
+        n = sdb_net_recv(c->fd, buf + len, cap - len);
+        if (n <= 0) break;
         len += (size_t)n;
         close_now = drain(c, &buf, &len, &off, &cap);
         if (close_now) break;
+        if (len == 0 && cap > CLIENT_BUF_KEEP) {
+            /* a big request is done: do not pin its buffer for the
+             * lifetime of the connection */
+            free(buf);
+            buf = NULL;
+            cap = 0;
+            off = 0;
+        }
     }
     free(buf);
+    /* after this no publisher touches c, so the socket can go */
+    sdb_session_unsubscribe_all(&c->sess);
     sdb_ctx_conn_closed(c->ctx);
 
     sdb_mutex_lock(&reg.mu);
@@ -158,6 +266,13 @@ static void conn_main(void *arg) {
     c->fd = SDB_SOCK_INVALID;
     c->done = 1;
     sdb_mutex_unlock(&reg.mu);
+}
+
+static void conn_free(conn_t *c) {
+    sdb_session_free(&c->sess);
+    sb_free(&c->pending);
+    sdb_mutex_destroy(&c->out_mu);
+    free(c);
 }
 
 /* Joins and frees connections whose threads have finished. */
@@ -181,8 +296,7 @@ static void reap_finished(void) {
         conn_t *c = done;
         done = c->next;
         sdb_thread_join(&c->th);
-        sdb_session_free(&c->sess);
-        free(c);
+        conn_free(c);
     }
 }
 
@@ -310,6 +424,7 @@ static int server_run(int argc, char **argv) {
     if (max_clients == 0) max_clients = DEFAULT_MAX_CLIENTS;
 
     if (sdb_net_init() != 0) { fprintf(stderr, "network init failed\n"); return 1; }
+    sdb_net_ignore_sigpipe();
     if (sdb_mutex_init(&reg.mu) != 0) { fprintf(stderr, "mutex init failed\n"); return 1; }
 
     memset(&dbopts, 0, sizeof dbopts);
@@ -381,9 +496,12 @@ static int server_run(int argc, char **argv) {
             }
             c = (conn_t*)calloc(1, sizeof *c);
             if (!c) { sdb_net_close(cfd); continue; }
+            if (sdb_mutex_init(&c->out_mu) != 0) { free(c); sdb_net_close(cfd); continue; }
             c->fd = cfd;
             c->ctx = g_ctx;
+            sb_init(&c->pending);
             sdb_session_init(&c->sess, g_ctx);
+            sdb_session_set_push(&c->sess, conn_push, c);
             sdb_ctx_conn_opened(g_ctx);
             sdb_mutex_lock(&reg.mu);
             c->next = reg.head;
@@ -400,8 +518,7 @@ static int server_run(int argc, char **argv) {
                 sdb_mutex_unlock(&reg.mu);
                 sdb_net_close(cfd);
                 sdb_ctx_conn_closed(g_ctx);
-                sdb_session_free(&c->sess);
-                free(c);
+                conn_free(c);
             }
         }
     }
@@ -418,8 +535,7 @@ static int server_run(int argc, char **argv) {
         while (c) {
             conn_t *nx = c->next;
             sdb_thread_join(&c->th);
-            sdb_session_free(&c->sess);
-            free(c);
+            conn_free(c);
             c = nx;
         }
         reg.head = NULL;
