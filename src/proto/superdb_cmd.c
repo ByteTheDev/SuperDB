@@ -48,7 +48,20 @@ struct sdb_ctx {
     size_t slow_head, slow_count;
     uint64_t slow_next_id;
     uint64_t next_client_id;
+    /* Pub/Sub: flat subscription list, guarded by ps_mu. Lock order is
+     * exec_mu -> ps_mu -> (transport lock inside push). */
+    sdb_mutex_t ps_mu;
+    struct ps_sub *subs;
+    size_t nsubs, subcap;
+    uint64_t published;
 };
+
+typedef struct ps_sub {
+    char *name;                 /* channel or glob pattern, NUL-terminated */
+    size_t nlen;
+    int pattern;
+    sdb_session_t *s;
+} ps_sub_t;
 
 typedef struct call call_t;
 typedef void (*cmd_fn)(call_t *c);
@@ -2294,6 +2307,231 @@ static void h_command(call_t *c) {
 /* ---------------- command table ---------------- */
 
 
+
+/* ---------------- Pub/Sub ---------------- */
+
+static int ps_has_locked(sdb_ctx_t *ctx, sdb_session_t *s, const char *n, size_t nl, int pat) {
+    size_t i;
+    for (i = 0; i < ctx->nsubs; i++) {
+        ps_sub_t *e = &ctx->subs[i];
+        if (e->s == s && e->pattern == pat && e->nlen == nl && memcmp(e->name, n, nl) == 0) return 1;
+    }
+    return 0;
+}
+
+/* 0 ok (added or already there), -1 out of memory. */
+static int ps_add_locked(sdb_ctx_t *ctx, sdb_session_t *s, const char *n, size_t nl, int pat) {
+    ps_sub_t *e;
+    if (ps_has_locked(ctx, s, n, nl, pat)) return 0;
+    if (ctx->nsubs == ctx->subcap) {
+        size_t nc = ctx->subcap ? ctx->subcap * 2 : 16;
+        ps_sub_t *ns = (ps_sub_t*)realloc(ctx->subs, nc * sizeof *ns);
+        if (!ns) return -1;
+        ctx->subs = ns;
+        ctx->subcap = nc;
+    }
+    e = &ctx->subs[ctx->nsubs];
+    e->name = (char*)malloc(nl + 1);
+    if (!e->name) return -1;
+    memcpy(e->name, n, nl);
+    e->name[nl] = '\0';
+    e->nlen = nl;
+    e->pattern = pat;
+    e->s = s;
+    ctx->nsubs++;
+    s->nsubs++;
+    return 0;
+}
+
+static void ps_del_at_locked(sdb_ctx_t *ctx, size_t i) {
+    ctx->subs[i].s->nsubs--;
+    free(ctx->subs[i].name);
+    ctx->subs[i] = ctx->subs[--ctx->nsubs];
+}
+
+/* 1 removed, 0 was not subscribed. */
+static int ps_del_locked(sdb_ctx_t *ctx, sdb_session_t *s, const char *n, size_t nl, int pat) {
+    size_t i;
+    for (i = 0; i < ctx->nsubs; i++) {
+        ps_sub_t *e = &ctx->subs[i];
+        if (e->s == s && e->pattern == pat && e->nlen == nl && memcmp(e->name, n, nl) == 0) {
+            ps_del_at_locked(ctx, i);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* *3 kind name count  (subscribe / unsubscribe confirmations) */
+static void ps_confirm(sbuf_t *out, const char *kind, const char *n, size_t nl, size_t count) {
+    sb_array(out, 3);
+    sb_bulk_str(out, kind);
+    if (n) sb_bulk(out, n, nl); else sb_nil(out);
+    sb_int(out, (int64_t)count);
+}
+
+/* SUBSCRIBE / PSUBSCRIBE channel [channel ...] */
+static void h_subscribe(call_t *c) {
+    int pat = c->def->name[0] == 'P', i;
+    sdb_ctx_t *ctx = c->ctx;
+    if (!c->s->push) { sb_err(c->out, "Pub/Sub is not available on this connection"); return; }
+    if (c->s->in_multi) { sb_err(c->out, "SUBSCRIBE inside MULTI is not allowed"); return; }
+    sdb_mutex_lock(&ctx->ps_mu);
+    for (i = 1; i < c->argc; i++) {
+        if (ps_add_locked(ctx, c->s, c->argv[i], c->al[i], pat) != 0) {
+            sdb_mutex_unlock(&ctx->ps_mu);
+            sb_err(c->out, "out of memory");
+            return;
+        }
+        ps_confirm(c->out, pat ? "psubscribe" : "subscribe", c->argv[i], c->al[i], c->s->nsubs);
+    }
+    sdb_mutex_unlock(&ctx->ps_mu);
+}
+
+/* UNSUBSCRIBE / PUNSUBSCRIBE [channel ...]  (no arguments = all of that kind) */
+static void h_unsubscribe(call_t *c) {
+    int pat = c->def->name[0] == 'P', i;
+    const char *kind = pat ? "punsubscribe" : "unsubscribe";
+    sdb_ctx_t *ctx = c->ctx;
+    sdb_mutex_lock(&ctx->ps_mu);
+    if (c->argc == 1) {
+        size_t j = 0, replied = 0;
+        while (j < ctx->nsubs) {
+            ps_sub_t *e = &ctx->subs[j];
+            if (e->s == c->s && e->pattern == pat) {
+                char *n = e->name;
+                size_t nl = e->nlen;
+                e->name = NULL;
+                ctx->subs[j].s->nsubs--;
+                ctx->subs[j] = ctx->subs[--ctx->nsubs];
+                ps_confirm(c->out, kind, n, nl, c->s->nsubs);
+                free(n);
+                replied++;
+            } else j++;
+        }
+        if (!replied) ps_confirm(c->out, kind, NULL, 0, c->s->nsubs);
+    } else {
+        for (i = 1; i < c->argc; i++) {
+            ps_del_locked(ctx, c->s, c->argv[i], c->al[i], pat);
+            ps_confirm(c->out, kind, c->argv[i], c->al[i], c->s->nsubs);
+        }
+    }
+    sdb_mutex_unlock(&ctx->ps_mu);
+}
+
+/* PUBLISH channel message -> number of subscriptions that received it.
+ * Delivery goes through each subscriber's push callback, which only queues:
+ * a slow subscriber never stalls the publisher. */
+static void h_publish(call_t *c) {
+    sdb_ctx_t *ctx = c->ctx;
+    const char *ch = c->argv[1], *msg = c->argv[2];
+    size_t cl = c->al[1], ml = c->al[2], i;
+    int64_t receivers = 0;
+    sbuf_t m;
+    sb_init(&m);
+    sdb_mutex_lock(&ctx->ps_mu);
+    for (i = 0; i < ctx->nsubs; i++) {
+        ps_sub_t *e = &ctx->subs[i];
+        if (e->pattern) {
+            if (!sdb_glob_match(e->name, e->nlen, ch, cl)) continue;
+            m.len = 0;
+            sb_array(&m, 4);
+            sb_bulk(&m, "pmessage", 8);
+            sb_bulk(&m, e->name, e->nlen);
+        } else {
+            if (e->nlen != cl || memcmp(e->name, ch, cl) != 0) continue;
+            m.len = 0;
+            sb_array(&m, 3);
+            sb_bulk(&m, "message", 7);
+        }
+        sb_bulk(&m, ch, cl);
+        sb_bulk(&m, msg, ml);
+        e->s->push(e->s->push_ud, m.data, m.len);
+        receivers++;
+    }
+    ctx->published++;
+    sdb_mutex_unlock(&ctx->ps_mu);
+    sb_free(&m);
+    sb_int(c->out, receivers);
+}
+
+/* PUBSUB CHANNELS [pattern] | NUMSUB [channel ...] | NUMPAT */
+static void h_pubsub(call_t *c) {
+    sdb_ctx_t *ctx = c->ctx;
+    const char *sub = c->argv[1];
+    size_t i, j;
+    sdb_mutex_lock(&ctx->ps_mu);
+    if (sdb_cmd_eq(sub, "CHANNELS") && c->argc <= 3) {
+        /* distinct channel names (not patterns), optionally filtered by a glob */
+        sbuf_t names;
+        size_t count = 0;
+        sb_init(&names);
+        for (i = 0; i < ctx->nsubs; i++) {
+            ps_sub_t *e = &ctx->subs[i];
+            int dup = 0;
+            if (e->pattern) continue;
+            if (c->argc == 3 && !sdb_glob_match(c->argv[2], c->al[2], e->name, e->nlen)) continue;
+            for (j = 0; j < i && !dup; j++)
+                dup = !ctx->subs[j].pattern && ctx->subs[j].nlen == e->nlen &&
+                      memcmp(ctx->subs[j].name, e->name, e->nlen) == 0;
+            if (dup) continue;
+            sb_bulk(&names, e->name, e->nlen);
+            count++;
+        }
+        sb_array(c->out, count);
+        if (names.len) sb_append(c->out, names.data, names.len);
+        sb_free(&names);
+    } else if (sdb_cmd_eq(sub, "NUMSUB")) {
+        int a;
+        sb_array(c->out, (size_t)(2 * (c->argc - 2)));
+        for (a = 2; a < c->argc; a++) {
+            int64_t n = 0;
+            for (i = 0; i < ctx->nsubs; i++)
+                if (!ctx->subs[i].pattern && ctx->subs[i].nlen == c->al[a] &&
+                    memcmp(ctx->subs[i].name, c->argv[a], c->al[a]) == 0) n++;
+            sb_bulk(c->out, c->argv[a], c->al[a]);
+            sb_int(c->out, n);
+        }
+    } else if (sdb_cmd_eq(sub, "NUMPAT") && c->argc == 2) {
+        int64_t n = 0;
+        for (i = 0; i < ctx->nsubs; i++) n += ctx->subs[i].pattern;
+        sb_int(c->out, n);
+    } else {
+        sb_err(c->out, "unknown PUBSUB subcommand (try CHANNELS, NUMSUB or NUMPAT)");
+    }
+    sdb_mutex_unlock(&ctx->ps_mu);
+}
+
+/* While subscribed, RESP2 clients may only manage subscriptions, PING or QUIT. */
+static int allowed_while_subscribed(const char *name) {
+    return sdb_cmd_eq(name, "SUBSCRIBE") || sdb_cmd_eq(name, "PSUBSCRIBE") ||
+           sdb_cmd_eq(name, "UNSUBSCRIBE") || sdb_cmd_eq(name, "PUNSUBSCRIBE") ||
+           sdb_cmd_eq(name, "PING") || sdb_cmd_eq(name, "QUIT") || sdb_cmd_eq(name, "EXIT");
+}
+
+void sdb_session_set_push(sdb_session_t *s, sdb_push_fn fn, void *ud) {
+    s->push = fn;
+    s->push_ud = ud;
+}
+
+int sdb_session_subscribed(sdb_session_t *s) {
+    /* nsubs is only ever changed by commands on this session, i.e. on the
+     * calling thread, so no lock (this runs before every recv) */
+    return s->nsubs > 0;
+}
+
+void sdb_session_unsubscribe_all(sdb_session_t *s) {
+    sdb_ctx_t *ctx = s->ctx;
+    size_t i = 0;
+    if (!ctx) return;
+    sdb_mutex_lock(&ctx->ps_mu);
+    while (i < ctx->nsubs) {
+        if (ctx->subs[i].s == s) ps_del_at_locked(ctx, i);
+        else i++;
+    }
+    sdb_mutex_unlock(&ctx->ps_mu);
+}
+
 /* ---------------- 2.3 commands ---------------- */
 
 /* SMISMEMBER key member [member ...] -> array of 0/1 */
@@ -2600,6 +2838,12 @@ static const cmd_def_t cmd_tab[] = {
     {"LPOS",        h_lpos,        3, 9,  0, 0, 0},
     {"HRANDFIELD",  h_hrandfield,  2, 4,  0, 0, 0},
     {"ZRANDMEMBER", h_zrandmember, 2, 4,  0, 0, 0},
+    {"SUBSCRIBE",   h_subscribe,   2, -1, 0, 0, 0},
+    {"PSUBSCRIBE",  h_subscribe,   2, -1, 0, 0, 0},
+    {"UNSUBSCRIBE", h_unsubscribe, 1, -1, 0, 0, 0},
+    {"PUNSUBSCRIBE",h_unsubscribe, 1, -1, 0, 0, 0},
+    {"PUBLISH",     h_publish,     3, 3,  0, 0, 0},
+    {"PUBSUB",      h_pubsub,      2, -1, 0, 0, 0},
     {"COMMAND",     h_command,     1, -1, 0, 0, 0},
     {"HELP",        h_command,     1, -1, 0, 0, 0}
 };
@@ -2674,6 +2918,12 @@ sdb_ctx_t *sdb_ctx_new(superdb_t *db, const char *password, long long slowlog_us
         free(ctx->calls); free(ctx->usec); free(ctx->password); free(ctx);
         return NULL;
     }
+    if (sdb_mutex_init(&ctx->ps_mu) != 0) {
+        sdb_mutex_destroy(&ctx->exec_mu);
+        sdb_mutex_destroy(&ctx->mu);
+        free(ctx->calls); free(ctx->usec); free(ctx->password); free(ctx);
+        return NULL;
+    }
     return ctx;
 }
 
@@ -2681,6 +2931,12 @@ void sdb_ctx_free(sdb_ctx_t *ctx) {
     if (!ctx) return;
     sdb_mutex_destroy(&ctx->mu);
     sdb_mutex_destroy(&ctx->exec_mu);
+    {
+        size_t i;
+        for (i = 0; i < ctx->nsubs; i++) free(ctx->subs[i].name);
+        free(ctx->subs);
+    }
+    sdb_mutex_destroy(&ctx->ps_mu);
     free(ctx->calls);
     free(ctx->usec);
     free(ctx->password);
@@ -2724,6 +2980,7 @@ void sdb_ctx_conn_closed(sdb_ctx_t *ctx) {
 
 void sdb_session_init(sdb_session_t *s, sdb_ctx_t *ctx) {
     memset(s, 0, sizeof *s);
+    s->ctx = ctx;
     s->authed = ctx->password == NULL;
     sdb_mutex_lock(&ctx->mu);
     s->id = ++ctx->next_client_id;
@@ -2731,6 +2988,7 @@ void sdb_session_init(sdb_session_t *s, sdb_ctx_t *ctx) {
 }
 
 void sdb_session_free(sdb_session_t *s) {
+    sdb_session_unsubscribe_all(s);
     session_clear_queue(s);
     free(s->q);
     s->q = NULL;
@@ -2803,6 +3061,21 @@ int sdb_dispatch(sdb_ctx_t *ctx, sdb_session_t *s, char **argv, size_t *arglen,
     if (!def) { sb_err(out, "unknown command"); return 0; }
     if (!s->authed && !def->noauth) {
         sb_raw_err(out, "NOAUTH Authentication required.");
+        return 0;
+    }
+    if (s->nsubs && !allowed_while_subscribed(def->name)) {
+        /* nsubs only changes on this session's own thread: safe to read */
+        char nm[32], msg[200];
+        lowercase_into(nm, sizeof nm, argv[0]);
+        snprintf(msg, sizeof msg, "Can't execute '%s': only (P)SUBSCRIBE / (P)UNSUBSCRIBE / PING / QUIT are allowed in this context", nm);
+        sb_err(out, msg);
+        return 0;
+    }
+    if (s->nsubs && sdb_cmd_eq(def->name, "PING")) {
+        /* RESP2 Pub/Sub mode answers PING as a message-shaped array */
+        sb_array(out, 2);
+        sb_bulk(out, "pong", 4);
+        if (argc > 1) sb_bulk(out, argv[1], arglen[1]); else sb_bulk(out, "", 0);
         return 0;
     }
     if (s->in_multi && !def->ctl) {

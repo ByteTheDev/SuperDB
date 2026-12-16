@@ -71,6 +71,18 @@ static int expectv(sdb_ctx_t *ctx, sdb_session_t *s, const char *line, const cha
     return ok;
 }
 
+/* Pub/Sub test transport: pushed messages pile up in a buffer. */
+static void push_collect(void *ud, const void *data, size_t n) {
+    sb_append((sbuf_t*)ud, data, n);
+}
+
+static int pushed_is(sbuf_t *b, const char *want) {
+    int ok = b->len == strlen(want) && memcmp(b->data, want, b->len) == 0;
+    if (!ok) printf("  pushed: %.*s\n  want: %s\n", (int)b->len, b->data ? b->data : "", want);
+    b->len = 0;
+    return ok;
+}
+
 #define TXN_ROUNDS 300
 
 typedef struct { sdb_ctx_t *ctx; int bad; } hammer_t;
@@ -355,6 +367,44 @@ int main(void) {
         superdb_free(v);
         superdb_close(bk);
         remove("test_cmd_backup.sdb");
+    }
+
+    /* ---- Pub/Sub ---- */
+    {
+        sdb_session_t sub, pub;
+        sbuf_t inbox;
+        sb_init(&inbox);
+        sdb_session_init(&sub, ctx);
+        sdb_session_init(&pub, ctx);
+        CHECK(contains(ctx, &pub, "SUBSCRIBE ch", "-ERR Pub/Sub is not available"), "SUBSCRIBE needs a push transport");
+        sdb_session_set_push(&sub, push_collect, &inbox);
+        CHECK(expectv(ctx, &sub, "SUBSCRIBE news sport",
+                      "*3\r\n$9\r\nsubscribe\r\n$4\r\nnews\r\n:1\r\n*3\r\n$9\r\nsubscribe\r\n$5\r\nsport\r\n:2\r\n"), "SUBSCRIBE");
+        CHECK(expectv(ctx, &sub, "PSUBSCRIBE n*", "*3\r\n$10\r\npsubscribe\r\n$2\r\nn*\r\n:3\r\n"), "PSUBSCRIBE");
+        CHECK(sdb_session_subscribed(&sub) == 1, "session is in Pub/Sub mode");
+        CHECK(contains(ctx, &sub, "GET k2", "-ERR Can't execute 'get'"), "only Pub/Sub commands while subscribed");
+        CHECK(expectv(ctx, &sub, "PING", "*2\r\n$4\r\npong\r\n$0\r\n\r\n"), "PING in Pub/Sub mode");
+        CHECK(expectv(ctx, &pub, "PUBLISH news hi", ":2\r\n"), "PUBLISH reaches channel and pattern");
+        CHECK(pushed_is(&inbox, "*3\r\n$7\r\nmessage\r\n$4\r\nnews\r\n$2\r\nhi\r\n"
+                                "*4\r\n$8\r\npmessage\r\n$2\r\nn*\r\n$4\r\nnews\r\n$2\r\nhi\r\n"), "message and pmessage delivered");
+        CHECK(expectv(ctx, &pub, "PUBLISH other x", ":0\r\n"), "PUBLISH with no subscribers");
+        CHECK(pushed_is(&inbox, ""), "nothing delivered for other channels");
+        CHECK(expectv(ctx, &pub, "PUBSUB CHANNELS", "*2\r\n$4\r\nnews\r\n$5\r\nsport\r\n"), "PUBSUB CHANNELS");
+        CHECK(expectv(ctx, &pub, "PUBSUB CHANNELS s*", "*1\r\n$5\r\nsport\r\n"), "PUBSUB CHANNELS pattern");
+        CHECK(expectv(ctx, &pub, "PUBSUB NUMSUB news zz", "*4\r\n$4\r\nnews\r\n:1\r\n$2\r\nzz\r\n:0\r\n"), "PUBSUB NUMSUB");
+        CHECK(expectv(ctx, &pub, "PUBSUB NUMPAT", ":1\r\n"), "PUBSUB NUMPAT");
+        CHECK(expectv(ctx, &sub, "UNSUBSCRIBE news", "*3\r\n$11\r\nunsubscribe\r\n$4\r\nnews\r\n:2\r\n"), "UNSUBSCRIBE one");
+        CHECK(expectv(ctx, &sub, "PUNSUBSCRIBE", "*3\r\n$12\r\npunsubscribe\r\n$2\r\nn*\r\n:1\r\n"), "PUNSUBSCRIBE all");
+        CHECK(expectv(ctx, &pub, "PUBLISH news again", ":0\r\n"), "unsubscribed channel gets nothing");
+        CHECK(expectv(ctx, &sub, "UNSUBSCRIBE", "*3\r\n$11\r\nunsubscribe\r\n$5\r\nsport\r\n:0\r\n"), "UNSUBSCRIBE all");
+        CHECK(expectv(ctx, &sub, "UNSUBSCRIBE", "*3\r\n$11\r\nunsubscribe\r\n$-1\r\n:0\r\n"), "UNSUBSCRIBE with nothing left");
+        CHECK(sdb_session_subscribed(&sub) == 0, "back to normal mode");
+        CHECK(expectv(ctx, &sub, "PING", "+PONG\r\n"), "normal commands work again");
+        CHECK(expectv(ctx, &sub, "SUBSCRIBE gone", "*3\r\n$9\r\nsubscribe\r\n$4\r\ngone\r\n:1\r\n"), "resubscribe");
+        sdb_session_free(&sub);           /* drops its subscriptions */
+        CHECK(expectv(ctx, &pub, "PUBLISH gone x", ":0\r\n"), "freed session no longer receives");
+        sdb_session_free(&pub);
+        sb_free(&inbox);
     }
 
     /* ---- 2.3 commands ---- */
