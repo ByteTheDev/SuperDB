@@ -54,7 +54,7 @@ sdb_sock_t sdb_net_listen(const char *host, int port) {
     a.sin_port = htons((unsigned short)port);
     if (strcmp(host, "0.0.0.0") == 0) a.sin_addr.s_addr = htonl(INADDR_ANY);
     else a.sin_addr.s_addr = inet_addr(host);
-    if (bind(ls, (struct sockaddr*)&a, sizeof a) != 0 || listen(ls, 128) != 0) {
+    if (bind(ls, (struct sockaddr*)&a, sizeof a) != 0 || listen(ls, 1024) != 0) {
         SDB_CLOSE(ls);
         return SDB_SOCK_INVALID;
     }

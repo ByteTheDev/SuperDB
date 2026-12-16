@@ -108,7 +108,7 @@ ZREVRANGE scores 0 9 WITHSCORES
 Values are **binary-safe** (can contain `\0`, newlines). Keys are C
 strings up to 64 KB (no embedded NUL).
 
-## What's new (unreleased)
+## What's new in 2.3
 
 **Speed:**
 
@@ -162,6 +162,11 @@ and the Redis 7 `NX`/`XX`/`GT`/`LT` conditions on `EXPIRE`/`PEXPIRE`/`EXPIREAT`.
 **Fixed:** values between 8 MB and the documented 64 MB limit could not be sent
 over the network (the server dropped the connection). The server now also
 ignores `SIGPIPE`.
+
+**Expiry and allocations:** an expired key is dropped from memory on read with
+no durable `DEL` append or `fsync`. Replay and the startup sweep still discard
+expired records, and compaction removes them from the log. `MSETNX`, `INCR`,
+and list pushes allocate less, and key hashes are computed once per call.
 
 Ideas for what comes next: [`docs/ROADMAP.md`](docs/ROADMAP.md).
 
