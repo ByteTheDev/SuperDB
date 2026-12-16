@@ -116,6 +116,17 @@ int main(void) {
     wait_idle(db);
     superdb_get_stats(db, &st);
     CHECK(st.compactions >= 1, "auto-compaction ran in the background");
+    /* On a slow or single-core box most of the overwrites can land while the
+     * rewrite runs. They are kept (appended after the rename), so the log can
+     * end above the threshold with no write left to trigger another pass.
+     * The policy is that the next write past the threshold compacts again:
+     * check exactly that, instead of depending on thread timing. */
+    if (st.log_bytes >= 64 * 1024) {
+        CHECK(st.dead_bytes >= 64 * 1024, "leftover log above threshold is garbage");
+        superdb_set_str(db, "hot", "value-3999");
+        wait_idle(db);
+        superdb_get_stats(db, &st);
+    }
     CHECK(st.log_bytes < 64 * 1024, "auto-compacted log stays small");
     CHECK(check_value(db, "hot", "value-3999"), "hot key holds the last value");
     superdb_close(db);
