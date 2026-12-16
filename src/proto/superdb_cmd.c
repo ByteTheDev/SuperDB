@@ -540,22 +540,48 @@ static void h_rename(call_t *c) {
 
 /* ---------------- expiry ---------------- */
 
+/* EXPIRE options (Redis 7): NX only without a TTL, XX only with one, GT/LT only
+ * if the new deadline is later/earlier. A key without a TTL counts as an
+ * infinite deadline for GT/LT. 0 = proceed, 1 = condition failed, -1 = syntax
+ * error (already replied). ms_left = the new TTL in ms from now. */
+static int expire_cond(call_t *c, const char *k, int i, int64_t ms_left) {
+    int64_t cur;
+    if (c->argc <= i) return 0;
+    if (c->argc > i + 1) { syntax_err(c); return -1; }
+    cur = superdb_ttl(c->ctx->db, k);            /* ms, -1 none, -2 missing */
+    if (cur == -2) return 1;
+    if (sdb_cmd_eq(c->argv[i], "NX")) return cur != -1;
+    if (sdb_cmd_eq(c->argv[i], "XX")) return cur == -1;
+    if (sdb_cmd_eq(c->argv[i], "GT")) return cur == -1 || ms_left <= cur;
+    if (sdb_cmd_eq(c->argv[i], "LT")) return cur != -1 && ms_left >= cur;
+    syntax_err(c);
+    return -1;
+}
+
 static void h_expire(call_t *c) {
     const char *k = karg(c, 1);
     int64_t ttl_ms;
+    int cond;
     if (!k) { key_err(c); return; }
     if (!parse_ttl(c, 2, c->def->name[0] == 'P' ? 1 : 1000, &ttl_ms)) return;
+    cond = expire_cond(c, k, 3, ttl_ms);
+    if (cond < 0) return;
+    if (cond) { sb_int(c->out, 0); return; }
     sb_int(c->out, superdb_expire(c->ctx->db, k, ttl_ms));
 }
 
 static void h_expireat(call_t *c) {
     const char *k = karg(c, 1);
     int64_t secs = 0;
+    int cond;
     if (!k) { key_err(c); return; }
     if (!parse_i64(c, 2, &secs) || secs < 0 || secs > TTL_MAX_SEC) {
         sb_err(c->out, "bad timestamp");
         return;
     }
+    cond = expire_cond(c, k, 3, secs * 1000 - sdb_now_ms());
+    if (cond < 0) return;
+    if (cond) { sb_int(c->out, 0); return; }
     sb_int(c->out, superdb_expireat(c->ctx->db, k, secs * 1000));
 }
 
@@ -2267,6 +2293,179 @@ static void h_command(call_t *c) {
 
 /* ---------------- command table ---------------- */
 
+
+/* ---------------- 2.3 commands ---------------- */
+
+/* SMISMEMBER key member [member ...] -> array of 0/1 */
+static void h_smismember(call_t *c) {
+    const char *k = karg(c, 1);
+    int i, t;
+    if (!k) { key_err(c); return; }
+    t = superdb_type(c->ctx->db, k);
+    if (t != SUPERDB_T_NONE && t != SUPERDB_T_SET) { err_rc(c, SUPERDB_WRONGTYPE); return; }
+    sb_array(c->out, (size_t)(c->argc - 2));
+    for (i = 2; i < c->argc; i++)
+        sb_int(c->out, superdb_sismember(c->ctx->db, k, c->argv[i], c->al[i]) == 1);
+}
+
+/* SINTERCARD numkeys key [key ...] [LIMIT limit] -> size of the intersection,
+ * stopping early at limit (0 = no limit). */
+static void h_sintercard(call_t *c) {
+    int64_t nk, limit = 0;
+    int argc_all = c->argc, last;
+    setres_t r;
+    if (!parse_i64(c, 1, &nk) || nk <= 0) { sb_err(c->out, "numkeys should be greater than 0"); return; }
+    if (nk > c->argc - 2) { sb_err(c->out, "Number of keys can't be greater than number of args"); return; }
+    last = 2 + (int)nk;
+    if (last < c->argc) {
+        if (last + 2 != c->argc || !sdb_cmd_eq(c->argv[last], "LIMIT")) { syntax_err(c); return; }
+        if (!parse_i64(c, last + 1, &limit) || limit < 0) { sb_err(c->out, "LIMIT can't be negative"); return; }
+    }
+    c->argc = last;                     /* set_* helpers read keys up to argc */
+    if (!set_keys_ok(c, 2)) { c->argc = argc_all; return; }
+    if (set_eval(c, 0, 2, &r) != 0) { c->argc = argc_all; sb_err(c->out, "out of memory"); return; }
+    c->argc = argc_all;
+    sb_int(c->out, (int64_t)(limit && r.n > (size_t)limit ? (size_t)limit : r.n));
+    setres_free(&r);
+}
+
+/* LPOS key element [RANK rank] [COUNT num] [MAXLEN len] */
+static void h_lpos(call_t *c) {
+    const char *k = karg(c, 1);
+    int64_t rank = 1, count = -1, maxlen = 0, matches = 0, emitted = 0;
+    superdb_items_t it;
+    size_t n, scanned;
+    int i, rc;
+    sbuf_t hits;
+    if (!k) { key_err(c); return; }
+    for (i = 3; i < c->argc; i += 2) {
+        int64_t v;
+        if (i + 1 >= c->argc) { syntax_err(c); return; }
+        if (!parse_i64(c, i + 1, &v)) { reply_not_int(c); return; }
+        if (sdb_cmd_eq(c->argv[i], "RANK")) {
+            if (v == 0 || v == INT64_MIN) {
+                sb_err(c->out, "RANK can't be zero: use 1 to start from the first match, 2 from the second ... or use negative to start from the end of the list");
+                return;
+            }
+            rank = v;
+        } else if (sdb_cmd_eq(c->argv[i], "COUNT")) {
+            if (v < 0) { sb_err(c->out, "COUNT can't be negative"); return; }
+            count = v;
+        } else if (sdb_cmd_eq(c->argv[i], "MAXLEN")) {
+            if (v < 0) { sb_err(c->out, "MAXLEN can't be negative"); return; }
+            maxlen = v;
+        } else { syntax_err(c); return; }
+    }
+    rc = superdb_lrange(c->ctx->db, k, 0, -1, &it);
+    if (rc < 0) { err_rc(c, rc); return; }
+    n = it.count;
+    sb_init(&hits);
+    for (scanned = 0; scanned < n; scanned++) {
+        size_t idx = rank > 0 ? scanned : n - 1 - scanned;
+        if (maxlen && (int64_t)scanned >= maxlen) break;
+        if (it.lens[idx] != c->al[2] || memcmp(it.items[idx], c->argv[2], c->al[2]) != 0) continue;
+        if (++matches < (rank > 0 ? rank : -rank)) continue;
+        sb_int(&hits, (int64_t)idx);
+        emitted++;
+        if (count < 0 || (count > 0 && emitted >= count)) break;
+    }
+    if (count < 0) {
+        if (emitted) sb_append(c->out, hits.data, hits.len);
+        else sb_nil(c->out);
+    } else {
+        sb_array(c->out, (size_t)emitted);
+        if (hits.len) sb_append(c->out, hits.data, hits.len);
+    }
+    sb_free(&hits);
+    superdb_free_items(&it);
+}
+
+/* Shared by HRANDFIELD (pairs = 1: items are field,value pairs) and
+ * ZRANDMEMBER (zset = 1: items are members, scores parallel). count < 0 may repeat; count >= 0 returns distinct picks. */
+static void reply_random_pick(call_t *c, const superdb_items_t *it, int zset,
+                              const double *scores, int has_count, int64_t count, int with) {
+    size_t total = zset ? it->count : it->count / 2, n, i;
+    size_t *idx;
+    if (!has_count) {
+        size_t j;
+        if (!total) { sb_nil(c->out); return; }
+        j = (size_t)rnd_below(total);
+        if (zset) sb_bulk(c->out, it->items[j], it->lens[j]);
+        else sb_bulk(c->out, it->items[2 * j], it->lens[2 * j]);
+        return;
+    }
+    if (count >= 0) n = (size_t)count < total ? (size_t)count : total;
+    else n = total ? (size_t)(-count) : 0;
+    if (count < 0 && n > 1000000) { sb_err(c->out, "value is out of range"); return; }
+    idx = (size_t*)malloc((n ? n : 1) * sizeof *idx);
+    if (!idx) { sb_err(c->out, "out of memory"); return; }
+    if (count >= 0) {
+        size_t *all = (size_t*)malloc((total ? total : 1) * sizeof *all);
+        if (!all) { free(idx); sb_err(c->out, "out of memory"); return; }
+        for (i = 0; i < total; i++) all[i] = i;
+        for (i = 0; i < n; i++) {            /* partial Fisher-Yates */
+            size_t j = i + (size_t)rnd_below(total - i), t = all[i];
+            all[i] = all[j]; all[j] = t;
+            idx[i] = all[i];
+        }
+        free(all);
+    } else {
+        for (i = 0; i < n; i++) idx[i] = (size_t)rnd_below(total);
+    }
+    sb_array(c->out, with ? 2 * n : n);
+    for (i = 0; i < n; i++) {
+        size_t j = idx[i];
+        if (zset) {
+            sb_bulk(c->out, it->items[j], it->lens[j]);
+            if (with && scores) reply_score(c->out, scores[j]);
+        } else {
+            sb_bulk(c->out, it->items[2 * j], it->lens[2 * j]);
+            if (with) sb_bulk(c->out, it->items[2 * j + 1], it->lens[2 * j + 1]);
+        }
+    }
+    free(idx);
+}
+
+static int parse_rand_args(call_t *c, const char *with_word, int64_t *count, int *with) {
+    *count = 1; *with = 0;
+    if (c->argc >= 3 && !parse_i64(c, 2, count)) { reply_not_int(c); return 0; }
+    if (c->argc == 4) {
+        if (!sdb_cmd_eq(c->argv[3], with_word)) { syntax_err(c); return 0; }
+        *with = 1;
+    }
+    return 1;
+}
+
+/* HRANDFIELD key [count [WITHVALUES]] */
+static void h_hrandfield(call_t *c) {
+    const char *k = karg(c, 1);
+    superdb_items_t it;
+    int64_t count;
+    int with, rc;
+    if (!k) { key_err(c); return; }
+    if (!parse_rand_args(c, "WITHVALUES", &count, &with)) return;
+    rc = superdb_hgetall(c->ctx->db, k, &it);
+    if (rc < 0) { err_rc(c, rc); return; }
+    reply_random_pick(c, &it, 0, NULL, c->argc >= 3, count, with);
+    superdb_free_items(&it);
+}
+
+/* ZRANDMEMBER key [count [WITHSCORES]] */
+static void h_zrandmember(call_t *c) {
+    const char *k = karg(c, 1);
+    superdb_items_t it;
+    double *sc = NULL;
+    int64_t count;
+    int with, rc;
+    if (!k) { key_err(c); return; }
+    if (!parse_rand_args(c, "WITHSCORES", &count, &with)) return;
+    rc = superdb_zrange(c->ctx->db, k, 0, -1, 0, &it, &sc);
+    if (rc < 0) { err_rc(c, rc); return; }
+    reply_random_pick(c, &it, 1, sc, c->argc >= 3, count, with);
+    superdb_free(sc);
+    superdb_free_items(&it);
+}
+
 static const cmd_def_t cmd_tab[] = {
     {"PING",        h_ping,        1, 2,  0, 0, 0},
     {"ECHO",        h_echo,        2, 2,  0, 0, 0},
@@ -2293,9 +2492,9 @@ static const cmd_def_t cmd_tab[] = {
     {"SCAN",        h_scan,        2, -1, 0, 0, 0},
     {"TYPE",        h_type,        2, 2,  0, 0, 0},
     {"RENAME",      h_rename,      3, 3,  1, 0, 0},
-    {"EXPIRE",      h_expire,      3, 3,  1, 0, 0},
-    {"PEXPIRE",     h_expire,      3, 3,  1, 0, 0},
-    {"EXPIREAT",    h_expireat,    3, 3,  1, 0, 0},
+    {"EXPIRE",      h_expire,      3, 4,  1, 0, 0},
+    {"PEXPIRE",     h_expire,      3, 4,  1, 0, 0},
+    {"EXPIREAT",    h_expireat,    3, 4,  1, 0, 0},
     {"PERSIST",     h_persist,     2, 2,  1, 0, 0},
     {"TTL",         h_ttl,         2, 2,  0, 0, 0},
     {"PTTL",        h_ttl,         2, 2,  0, 0, 0},
@@ -2396,6 +2595,11 @@ static const cmd_def_t cmd_tab[] = {
     {"ZMSCORE",     h_zmscore,     3, -1, 0, 0, 0},
     {"ZUNIONSTORE", h_zstore,      4, -1, 1, 0, 0},
     {"ZINTERSTORE", h_zstore,      4, -1, 1, 0, 0},
+    {"SMISMEMBER",  h_smismember,  3, -1, 0, 0, 0},
+    {"SINTERCARD",  h_sintercard,  3, -1, 0, 0, 0},
+    {"LPOS",        h_lpos,        3, 9,  0, 0, 0},
+    {"HRANDFIELD",  h_hrandfield,  2, 4,  0, 0, 0},
+    {"ZRANDMEMBER", h_zrandmember, 2, 4,  0, 0, 0},
     {"COMMAND",     h_command,     1, -1, 0, 0, 0},
     {"HELP",        h_command,     1, -1, 0, 0, 0}
 };

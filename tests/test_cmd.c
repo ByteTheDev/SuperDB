@@ -357,6 +357,42 @@ int main(void) {
         remove("test_cmd_backup.sdb");
     }
 
+    /* ---- 2.3 commands ---- */
+    CHECK(expectv(ctx, &s, "SADD ns a b c", ":3\r\n"), "SADD for 2.3 tests");
+    CHECK(expectv(ctx, &s, "SADD nt b c d", ":3\r\n"), "SADD second set");
+    CHECK(expectv(ctx, &s, "SMISMEMBER ns a x c", "*3\r\n:1\r\n:0\r\n:1\r\n"), "SMISMEMBER");
+    CHECK(expectv(ctx, &s, "SMISMEMBER nomissing a", "*1\r\n:0\r\n"), "SMISMEMBER on a missing key");
+    CHECK(expectv(ctx, &s, "SINTERCARD 2 ns nt", ":2\r\n"), "SINTERCARD");
+    CHECK(expectv(ctx, &s, "SINTERCARD 2 ns nt LIMIT 1", ":1\r\n"), "SINTERCARD LIMIT");
+    CHECK(contains(ctx, &s, "SINTERCARD 3 ns nt", "-ERR"), "SINTERCARD numkeys too large");
+    CHECK(expectv(ctx, &s, "RPUSH nl a b c 1 2 3 c c", ":8\r\n"), "RPUSH for LPOS");
+    CHECK(expectv(ctx, &s, "LPOS nl c", ":2\r\n"), "LPOS first match");
+    CHECK(expectv(ctx, &s, "LPOS nl c RANK 2", ":6\r\n"), "LPOS RANK 2");
+    CHECK(expectv(ctx, &s, "LPOS nl c RANK -1", ":7\r\n"), "LPOS negative RANK");
+    CHECK(expectv(ctx, &s, "LPOS nl c COUNT 0", "*3\r\n:2\r\n:6\r\n:7\r\n"), "LPOS COUNT 0 = all");
+    CHECK(expectv(ctx, &s, "LPOS nl c COUNT 2 RANK -1", "*2\r\n:7\r\n:6\r\n"), "LPOS COUNT from the tail");
+    CHECK(expectv(ctx, &s, "LPOS nl c MAXLEN 2", "$-1\r\n"), "LPOS MAXLEN");
+    CHECK(expectv(ctx, &s, "LPOS nl zz COUNT 1", "*0\r\n"), "LPOS no match with COUNT");
+    CHECK(contains(ctx, &s, "LPOS nl c RANK 0", "-ERR RANK"), "LPOS RANK 0 is an error");
+    CHECK(expectv(ctx, &s, "HSET nh f1 v1", ":1\r\n"), "HSET for HRANDFIELD");
+    CHECK(expectv(ctx, &s, "HRANDFIELD nh", "$2\r\nf1\r\n"), "HRANDFIELD single");
+    CHECK(expectv(ctx, &s, "HRANDFIELD nh 5 WITHVALUES", "*2\r\n$2\r\nf1\r\n$2\r\nv1\r\n"), "HRANDFIELD WITHVALUES caps at size");
+    CHECK(expectv(ctx, &s, "HRANDFIELD nh -3", "*3\r\n$2\r\nf1\r\n$2\r\nf1\r\n$2\r\nf1\r\n"), "HRANDFIELD negative count repeats");
+    CHECK(expectv(ctx, &s, "HRANDFIELD nohash", "$-1\r\n"), "HRANDFIELD missing key");
+    CHECK(expectv(ctx, &s, "ZADD nz 1.5 m", ":1\r\n"), "ZADD for ZRANDMEMBER");
+    CHECK(expectv(ctx, &s, "ZRANDMEMBER nz 1 WITHSCORES", "*2\r\n$1\r\nm\r\n$3\r\n1.5\r\n"), "ZRANDMEMBER WITHSCORES");
+    CHECK(expectv(ctx, &s, "ZRANDMEMBER nozset 2", "*0\r\n"), "ZRANDMEMBER missing key");
+    CHECK(expectv(ctx, &s, "SET ek v", "+OK\r\n"), "SET for EXPIRE options");
+    CHECK(expectv(ctx, &s, "EXPIRE ek 100 XX", ":0\r\n"), "EXPIRE XX skips a key without TTL");
+    CHECK(expectv(ctx, &s, "EXPIRE ek 100 NX", ":1\r\n"), "EXPIRE NX sets a first TTL");
+    CHECK(expectv(ctx, &s, "EXPIRE ek 200 NX", ":0\r\n"), "EXPIRE NX skips a key with TTL");
+    CHECK(expectv(ctx, &s, "EXPIRE ek 50 GT", ":0\r\n"), "EXPIRE GT skips a shorter TTL");
+    CHECK(expectv(ctx, &s, "EXPIRE ek 200 GT", ":1\r\n"), "EXPIRE GT extends");
+    CHECK(expectv(ctx, &s, "EXPIRE ek 300 LT", ":0\r\n"), "EXPIRE LT skips a longer TTL");
+    CHECK(expectv(ctx, &s, "PEXPIRE ek 50000 LT", ":1\r\n"), "PEXPIRE LT shortens");
+    CHECK(contains(ctx, &s, "EXPIRE ek 10 SOON", "-ERR"), "EXPIRE bad option");
+    CHECK(expectv(ctx, &s, "EXPIRE nokey 10 NX", ":0\r\n"), "EXPIRE option on a missing key");
+
     /* ---- BGREWRITEAOF / COMPACT ---- */
     r = R(ctx, &s, "BGREWRITEAOF", NULL);
     CHECK(r && strncmp(r, "+Background", 11) == 0, "BGREWRITEAOF starts a background rewrite");
