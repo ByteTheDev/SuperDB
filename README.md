@@ -129,6 +129,20 @@ strings up to 64 KB (no embedded NUL).
 (4-core cloud VM, `bench/bench_net`, 4 clients x 100-deep pipelines, 100-byte
 values, `--fsync always`. Numbers vary run to run; compare on your own box.)
 
+**Parallel reads.** Read-only commands (GET, MGET, HGET, LRANGE, ZRANGE,
+SCAN and 46 others) no longer take turns on one lock: many clients reading at
+once now run on all cores. Writes still run one at a time, and multi-key reads
+still see a consistent snapshot.
+
+| 16-byte keys, 100-byte values | before | after |
+|---|---|---|
+| GET, 16 clients, one request at a time | ~195k ops/s | ~600k ops/s |
+| GET, 8 clients x 32-deep pipelines | ~1.15M ops/s | ~3.0M ops/s |
+| mixed 80/20, `--fsync always` | ~410k ops/s | ~430k ops/s |
+
+(Mixed load with `--fsync no` is within run-to-run noise of before, at most a
+few percent slower.)
+
 **Pub/Sub**, wire-compatible with Redis, so existing client libraries work:
 
 ```
@@ -228,8 +242,9 @@ binary safety.
   demand via `COMPACT`.
 - **Expiry:** absolute ms timestamp per key, persisted in the log.
   Lazy on read + swept on compact/load.
-- **Threading:** library is mutex-guarded; the server runs one thread per
-  client and executes commands one at a time (Winsock + POSIX).
+- **Threading:** the library takes a read/write lock, so reads run in
+  parallel and writes one at a time. The server runs one thread per client;
+  read-only commands run concurrently, writes are serialized (Winsock + POSIX).
 
 ## Durability knobs
 

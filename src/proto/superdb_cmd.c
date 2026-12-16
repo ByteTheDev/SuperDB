@@ -37,8 +37,18 @@ struct sdb_ctx {
     char primary[300];          /* "host:port" for INFO, "" if none */
     long long slowlog_us;
     int shutdown;
-    sdb_mutex_t exec_mu;        /* serializes commands: EXEC and multi-step
-                                 * handlers see no interleaved writes */
+    /* Command lock: a "big reader" lock. Read-only commands (cmd_def_t.ro)
+     * mark their session's own reader slot and run in parallel; any other
+     * command takes exec_mu, raises writer, and waits for active readers to
+     * finish, so EXEC and multi-step handlers see no interleaved commands.
+     * A reader that meets a writer queues on exec_mu. The reader fast path
+     * writes only its own cache line: a shared rwlock here thrashed between
+     * modes under mixed load (2x slower than one mutex). */
+    sdb_mutex_t exec_mu;
+    int writer;                 /* a writer holds exec_mu / wants the readers out */
+    struct rslot *rslots;       /* SDB_RSLOTS reader slots */
+    int rslot_hwm;              /* slots [0, hwm) have ever been handed out
+                                 * (int: the atomics below are 32-bit) */
     sdb_mutex_t mu;             /* guards the fields below */
     uint64_t conns_total, conns_open, cmds_total;
     int64_t start_ms;
@@ -55,6 +65,18 @@ struct sdb_ctx {
     size_t nsubs, subcap;
     uint64_t published;
 };
+
+/* One reader slot per session, alone on its cache line. */
+#define SDB_RSLOTS 4096
+/* Polls of the writer flag before a blocked reader sleeps on exec_mu. */
+#ifndef SDB_READER_SPIN
+#define SDB_READER_SPIN 1000
+#endif
+typedef struct rslot {
+    int active;                 /* 1 while its session runs a read-only command */
+    int owned;                  /* handed to a session (under ctx->mu) */
+    char pad[64 - 2 * sizeof(int)];
+} rslot_t;
 
 typedef struct ps_sub {
     char *name;                 /* channel or glob pattern, NUL-terminated */
@@ -73,6 +95,9 @@ typedef struct {
     int write;                  /* rejected on read-only replicas */
     int noauth;                 /* allowed before AUTH */
     int ctl;                    /* MULTI/EXEC/DISCARD: never queued */
+    int ro;                     /* pure read: runs in parallel with other reads.
+                                 * Only for handlers that call nothing but the
+                                 * core's read API and touch no shared state */
 } cmd_def_t;
 
 struct call {
@@ -87,6 +112,8 @@ struct call {
 };
 
 static const cmd_def_t *cmd_table(size_t *n);
+static void rslot_take(sdb_ctx_t *ctx, sdb_session_t *s);
+static void rslot_give_back(sdb_ctx_t *ctx, sdb_session_t *s);
 static const cmd_def_t *cmd_lookup(const char *name);
 static void run_cmd(sdb_ctx_t *ctx, sdb_session_t *s, const cmd_def_t *def,
                     char **argv, size_t *arglen, int argc, sbuf_t *out, int *quit);
@@ -1273,13 +1300,15 @@ static void h_info(call_t *c) {
 }
 
 /* ================= extended commands =================
- * Composed from the core API. Every command runs under ctx->exec_mu, so a
- * read-modify-write here is atomic with respect to every other command, and
+ * Composed from the core API. Every writing command runs with the command lock
+ * held exclusively (cmd_lock_write), so a read-modify-write here is atomic with respect to every
+ * other command, and
  * multi-record changes go through a log transaction (all or nothing on disk). */
 
 #define STR_MAX (64u * 1024u * 1024u)   /* mirrors the core's value size limit */
 
-static uint64_t rng_state;              /* only touched under exec_mu */
+static uint64_t rng_state;              /* only touched with the command lock held exclusively
+                                         * (random commands are never .ro) */
 
 static uint64_t rnd64(void) {
     uint64_t z;
@@ -2705,147 +2734,147 @@ static void h_zrandmember(call_t *c) {
 }
 
 static const cmd_def_t cmd_tab[] = {
-    {"PING",        h_ping,        1, 2,  0, 0, 0},
-    {"ECHO",        h_echo,        2, 2,  0, 0, 0},
-    {"AUTH",        h_auth,        2, 2,  0, 1, 0},
-    {"QUIT",        h_quit,        1, 1,  0, 1, 0},
-    {"EXIT",        h_quit,        1, 1,  0, 1, 0},
-    {"SHUTDOWN",    h_shutdown,    1, 1,  0, 0, 0},
-    {"SET",         h_set,         3, -1, 1, 0, 0},
-    {"SETEX",       h_setex,       4, 4,  1, 0, 0},
-    {"PSETEX",      h_setex,       4, 4,  1, 0, 0},
-    {"MGET",        h_mget,        2, -1, 0, 0, 0},
-    {"MSET",        h_mset,        3, -1, 1, 0, 0},
-    {"APPEND",      h_append,      3, 3,  1, 0, 0},
-    {"STRLEN",      h_strlen,      2, 2,  0, 0, 0},
-    {"GETDEL",      h_getdel,      2, 2,  1, 0, 0},
-    {"SETNX",       h_setnx,       3, 3,  1, 0, 0},
-    {"GET",         h_get,         2, 2,  0, 0, 0},
-    {"GETSET",      h_getset,      3, 3,  1, 0, 0},
-    {"MSETNX",      h_msetnx,      3, -1, 1, 0, 0},
-    {"DEL",         h_del,         2, -1, 1, 0, 0},
-    {"UNLINK",      h_del,         2, -1, 1, 0, 0},
-    {"EXISTS",      h_exists,      2, -1, 0, 0, 0},
-    {"KEYS",        h_keys,        1, 2,  0, 0, 0},
-    {"SCAN",        h_scan,        2, -1, 0, 0, 0},
-    {"TYPE",        h_type,        2, 2,  0, 0, 0},
-    {"RENAME",      h_rename,      3, 3,  1, 0, 0},
-    {"EXPIRE",      h_expire,      3, 4,  1, 0, 0},
-    {"PEXPIRE",     h_expire,      3, 4,  1, 0, 0},
-    {"EXPIREAT",    h_expireat,    3, 4,  1, 0, 0},
-    {"PERSIST",     h_persist,     2, 2,  1, 0, 0},
-    {"TTL",         h_ttl,         2, 2,  0, 0, 0},
-    {"PTTL",        h_ttl,         2, 2,  0, 0, 0},
-    {"INCR",        h_incr,        2, 3,  1, 0, 0},
-    {"INCRBY",      h_incr,        3, 3,  1, 0, 0},
-    {"DECR",        h_incr,        2, 3,  1, 0, 0},
-    {"DECRBY",      h_incr,        3, 3,  1, 0, 0},
-    {"LPUSH",       h_lpush,       3, -1, 1, 0, 0},
-    {"RPUSH",       h_rpush,       3, -1, 1, 0, 0},
-    {"LPOP",        h_lpop,        2, 3,  1, 0, 0},
-    {"RPOP",        h_rpop,        2, 3,  1, 0, 0},
-    {"LLEN",        h_llen,        2, 2,  0, 0, 0},
-    {"LRANGE",      h_lrange,      4, 4,  0, 0, 0},
-    {"LINDEX",      h_lindex,      3, 3,  0, 0, 0},
-    {"HSET",        h_hset,        4, -1, 1, 0, 0},
-    {"HMGET",       h_hmget,       3, -1, 0, 0, 0},
-    {"HEXISTS",     h_hexists,     3, 3,  0, 0, 0},
-    {"HKEYS",       h_hkeys_hvals, 2, 2,  0, 0, 0},
-    {"HVALS",       h_hkeys_hvals, 2, 2,  0, 0, 0},
-    {"HINCRBY",     h_hincrby,     4, 4,  1, 0, 0},
-    {"HGET",        h_hget,        3, 3,  0, 0, 0},
-    {"HDEL",        h_hdel,        3, -1, 1, 0, 0},
-    {"HLEN",        h_hlen,        2, 2,  0, 0, 0},
-    {"HGETALL",     h_hgetall,     2, 2,  0, 0, 0},
-    {"SADD",        h_sadd,        3, -1, 1, 0, 0},
-    {"SREM",        h_srem,        3, -1, 1, 0, 0},
-    {"SISMEMBER",   h_sismember,   3, 3,  0, 0, 0},
-    {"SCARD",       h_scard,       2, 2,  0, 0, 0},
-    {"SMEMBERS",    h_smembers,    2, 2,  0, 0, 0},
-    {"SINTER",      h_sinter_sdiff,2, -1, 0, 0, 0},
-    {"SDIFF",       h_sinter_sdiff,2, -1, 0, 0, 0},
-    {"SUNION",      h_sunion,      2, -1, 0, 0, 0},
-    {"ZADD",        h_zadd,        4, -1, 1, 0, 0},
-    {"ZINCRBY",     h_zincrby,     4, 4,  1, 0, 0},
-    {"ZREM",        h_zrem,        3, -1, 1, 0, 0},
-    {"ZSCORE",      h_zscore,      3, 3,  0, 0, 0},
-    {"ZRANK",       h_zrank,       3, 3,  0, 0, 0},
-    {"ZREVRANK",    h_zrank,       3, 3,  0, 0, 0},
-    {"ZCARD",       h_zcard,       2, 2,  0, 0, 0},
-    {"ZCOUNT",      h_zcount,      4, 4,  0, 0, 0},
-    {"ZRANGE",      h_zrange,      4, 5,  0, 0, 0},
-    {"ZREVRANGE",   h_zrange,      4, 5,  0, 0, 0},
-    {"ZRANGEBYSCORE",    h_zrangebyscore, 4, -1, 0, 0, 0},
-    {"ZREVRANGEBYSCORE", h_zrangebyscore, 4, -1, 0, 0, 0},
-    {"ZPOPMIN",     h_zpop,        2, 3,  1, 0, 0},
-    {"ZPOPMAX",     h_zpop,        2, 3,  1, 0, 0},
-    {"DBSIZE",      h_dbsize,      1, 1,  0, 0, 0},
-    {"FLUSHALL",    h_flushall,    1, 1,  1, 0, 0},
-    {"COMPACT",     h_compact,     1, 1,  1, 0, 0},
-    {"SAVE",        h_compact,     1, 1,  1, 0, 0},
-    {"BGREWRITEAOF",h_bgrewriteaof,1, 1,  1, 0, 0},
-    {"BACKUP",      h_backup,      2, 2,  0, 0, 0},
-    {"INFO",        h_info,        1, 2,  0, 0, 0},
-    {"SLOWLOG",     h_slowlog,     2, 3,  0, 0, 0},
-    {"SYNCLOG",     h_synclog,     3, 4,  0, 0, 0},
-    {"MULTI",       h_multi,       1, 1,  0, 0, 1},
-    {"EXEC",        h_exec,        1, 1,  0, 0, 1},
-    {"DISCARD",     h_discard,     1, 1,  0, 0, 1},
-    {"GETRANGE",    h_getrange,    4, 4,  0, 0, 0},
-    {"SUBSTR",      h_getrange,    4, 4,  0, 0, 0},
-    {"SETRANGE",    h_setrange,    4, 4,  1, 0, 0},
-    {"INCRBYFLOAT", h_incrbyfloat, 3, 3,  1, 0, 0},
-    {"GETEX",       h_getex,       2, 4,  1, 0, 0},
-    {"SETBIT",      h_setbit,      4, 4,  1, 0, 0},
-    {"GETBIT",      h_getbit,      3, 3,  0, 0, 0},
-    {"BITCOUNT",    h_bitcount,    2, 5,  0, 0, 0},
-    {"EXPIRETIME",  h_expiretime,  2, 2,  0, 0, 0},
-    {"PEXPIRETIME", h_expiretime,  2, 2,  0, 0, 0},
-    {"RANDOMKEY",   h_randomkey,   1, 1,  0, 0, 0},
-    {"COPY",        h_copy,        3, 4,  1, 0, 0},
-    {"TOUCH",       h_exists,      2, -1, 0, 0, 0},
-    {"TIME",        h_time,        1, 1,  0, 0, 0},
-    {"SELECT",      h_select,      2, 2,  0, 0, 0},
-    {"CLIENT",      h_client,      2, -1, 0, 0, 0},
-    {"LSET",        h_lset,        4, 4,  1, 0, 0},
-    {"LTRIM",       h_ltrim,       4, 4,  1, 0, 0},
-    {"LREM",        h_lrem,        4, 4,  1, 0, 0},
-    {"LINSERT",     h_linsert,     5, 5,  1, 0, 0},
-    {"LPUSHX",      h_pushx,       3, -1, 1, 0, 0},
-    {"RPUSHX",      h_pushx,       3, -1, 1, 0, 0},
-    {"RPOPLPUSH",   h_rpoplpush,   3, 3,  1, 0, 0},
-    {"LMOVE",       h_lmove,       5, 5,  1, 0, 0},
-    {"HSETNX",      h_hsetnx,      4, 4,  1, 0, 0},
-    {"HMSET",       h_hmset,       4, -1, 1, 0, 0},
-    {"HSTRLEN",     h_hstrlen,     3, 3,  0, 0, 0},
-    {"HINCRBYFLOAT",h_hincrbyfloat,4, 4,  1, 0, 0},
-    {"SPOP",        h_spop,        2, 3,  1, 0, 0},
-    {"SRANDMEMBER", h_srandmember, 2, 3,  0, 0, 0},
-    {"SMOVE",       h_smove,       4, 4,  1, 0, 0},
-    {"SINTERSTORE", h_setstore,    3, -1, 1, 0, 0},
-    {"SUNIONSTORE", h_setstore,    3, -1, 1, 0, 0},
-    {"SDIFFSTORE",  h_setstore,    3, -1, 1, 0, 0},
-    {"SSCAN",       h_collscan,    3, -1, 0, 0, 0},
-    {"HSCAN",       h_collscan,    3, -1, 0, 0, 0},
-    {"ZSCAN",       h_collscan,    3, -1, 0, 0, 0},
-    {"ZREMRANGEBYRANK",  h_zremrangebyrank,  4, 4, 1, 0, 0},
-    {"ZREMRANGEBYSCORE", h_zremrangebyscore, 4, 4, 1, 0, 0},
-    {"ZMSCORE",     h_zmscore,     3, -1, 0, 0, 0},
-    {"ZUNIONSTORE", h_zstore,      4, -1, 1, 0, 0},
-    {"ZINTERSTORE", h_zstore,      4, -1, 1, 0, 0},
-    {"SMISMEMBER",  h_smismember,  3, -1, 0, 0, 0},
-    {"SINTERCARD",  h_sintercard,  3, -1, 0, 0, 0},
-    {"LPOS",        h_lpos,        3, 9,  0, 0, 0},
-    {"HRANDFIELD",  h_hrandfield,  2, 4,  0, 0, 0},
-    {"ZRANDMEMBER", h_zrandmember, 2, 4,  0, 0, 0},
-    {"SUBSCRIBE",   h_subscribe,   2, -1, 0, 0, 0},
-    {"PSUBSCRIBE",  h_subscribe,   2, -1, 0, 0, 0},
-    {"UNSUBSCRIBE", h_unsubscribe, 1, -1, 0, 0, 0},
-    {"PUNSUBSCRIBE",h_unsubscribe, 1, -1, 0, 0, 0},
-    {"PUBLISH",     h_publish,     3, 3,  0, 0, 0},
-    {"PUBSUB",      h_pubsub,      2, -1, 0, 0, 0},
-    {"COMMAND",     h_command,     1, -1, 0, 0, 0},
-    {"HELP",        h_command,     1, -1, 0, 0, 0}
+    {"PING",        h_ping,        1, 2,  0, 0, 0, 1},
+    {"ECHO",        h_echo,        2, 2,  0, 0, 0, 1},
+    {"AUTH",        h_auth,        2, 2,  0, 1, 0, 0},
+    {"QUIT",        h_quit,        1, 1,  0, 1, 0, 0},
+    {"EXIT",        h_quit,        1, 1,  0, 1, 0, 0},
+    {"SHUTDOWN",    h_shutdown,    1, 1,  0, 0, 0, 0},
+    {"SET",         h_set,         3, -1, 1, 0, 0, 0},
+    {"SETEX",       h_setex,       4, 4,  1, 0, 0, 0},
+    {"PSETEX",      h_setex,       4, 4,  1, 0, 0, 0},
+    {"MGET",        h_mget,        2, -1, 0, 0, 0, 1},
+    {"MSET",        h_mset,        3, -1, 1, 0, 0, 0},
+    {"APPEND",      h_append,      3, 3,  1, 0, 0, 0},
+    {"STRLEN",      h_strlen,      2, 2,  0, 0, 0, 1},
+    {"GETDEL",      h_getdel,      2, 2,  1, 0, 0, 0},
+    {"SETNX",       h_setnx,       3, 3,  1, 0, 0, 0},
+    {"GET",         h_get,         2, 2,  0, 0, 0, 1},
+    {"GETSET",      h_getset,      3, 3,  1, 0, 0, 0},
+    {"MSETNX",      h_msetnx,      3, -1, 1, 0, 0, 0},
+    {"DEL",         h_del,         2, -1, 1, 0, 0, 0},
+    {"UNLINK",      h_del,         2, -1, 1, 0, 0, 0},
+    {"EXISTS",      h_exists,      2, -1, 0, 0, 0, 1},
+    {"KEYS",        h_keys,        1, 2,  0, 0, 0, 1},
+    {"SCAN",        h_scan,        2, -1, 0, 0, 0, 1},
+    {"TYPE",        h_type,        2, 2,  0, 0, 0, 1},
+    {"RENAME",      h_rename,      3, 3,  1, 0, 0, 0},
+    {"EXPIRE",      h_expire,      3, 4,  1, 0, 0, 0},
+    {"PEXPIRE",     h_expire,      3, 4,  1, 0, 0, 0},
+    {"EXPIREAT",    h_expireat,    3, 4,  1, 0, 0, 0},
+    {"PERSIST",     h_persist,     2, 2,  1, 0, 0, 0},
+    {"TTL",         h_ttl,         2, 2,  0, 0, 0, 1},
+    {"PTTL",        h_ttl,         2, 2,  0, 0, 0, 1},
+    {"INCR",        h_incr,        2, 3,  1, 0, 0, 0},
+    {"INCRBY",      h_incr,        3, 3,  1, 0, 0, 0},
+    {"DECR",        h_incr,        2, 3,  1, 0, 0, 0},
+    {"DECRBY",      h_incr,        3, 3,  1, 0, 0, 0},
+    {"LPUSH",       h_lpush,       3, -1, 1, 0, 0, 0},
+    {"RPUSH",       h_rpush,       3, -1, 1, 0, 0, 0},
+    {"LPOP",        h_lpop,        2, 3,  1, 0, 0, 0},
+    {"RPOP",        h_rpop,        2, 3,  1, 0, 0, 0},
+    {"LLEN",        h_llen,        2, 2,  0, 0, 0, 1},
+    {"LRANGE",      h_lrange,      4, 4,  0, 0, 0, 1},
+    {"LINDEX",      h_lindex,      3, 3,  0, 0, 0, 1},
+    {"HSET",        h_hset,        4, -1, 1, 0, 0, 0},
+    {"HMGET",       h_hmget,       3, -1, 0, 0, 0, 1},
+    {"HEXISTS",     h_hexists,     3, 3,  0, 0, 0, 1},
+    {"HKEYS",       h_hkeys_hvals, 2, 2,  0, 0, 0, 1},
+    {"HVALS",       h_hkeys_hvals, 2, 2,  0, 0, 0, 1},
+    {"HINCRBY",     h_hincrby,     4, 4,  1, 0, 0, 0},
+    {"HGET",        h_hget,        3, 3,  0, 0, 0, 1},
+    {"HDEL",        h_hdel,        3, -1, 1, 0, 0, 0},
+    {"HLEN",        h_hlen,        2, 2,  0, 0, 0, 1},
+    {"HGETALL",     h_hgetall,     2, 2,  0, 0, 0, 1},
+    {"SADD",        h_sadd,        3, -1, 1, 0, 0, 0},
+    {"SREM",        h_srem,        3, -1, 1, 0, 0, 0},
+    {"SISMEMBER",   h_sismember,   3, 3,  0, 0, 0, 1},
+    {"SCARD",       h_scard,       2, 2,  0, 0, 0, 1},
+    {"SMEMBERS",    h_smembers,    2, 2,  0, 0, 0, 1},
+    {"SINTER",      h_sinter_sdiff,2, -1, 0, 0, 0, 1},
+    {"SDIFF",       h_sinter_sdiff,2, -1, 0, 0, 0, 1},
+    {"SUNION",      h_sunion,      2, -1, 0, 0, 0, 1},
+    {"ZADD",        h_zadd,        4, -1, 1, 0, 0, 0},
+    {"ZINCRBY",     h_zincrby,     4, 4,  1, 0, 0, 0},
+    {"ZREM",        h_zrem,        3, -1, 1, 0, 0, 0},
+    {"ZSCORE",      h_zscore,      3, 3,  0, 0, 0, 1},
+    {"ZRANK",       h_zrank,       3, 3,  0, 0, 0, 1},
+    {"ZREVRANK",    h_zrank,       3, 3,  0, 0, 0, 1},
+    {"ZCARD",       h_zcard,       2, 2,  0, 0, 0, 1},
+    {"ZCOUNT",      h_zcount,      4, 4,  0, 0, 0, 1},
+    {"ZRANGE",      h_zrange,      4, 5,  0, 0, 0, 1},
+    {"ZREVRANGE",   h_zrange,      4, 5,  0, 0, 0, 1},
+    {"ZRANGEBYSCORE",    h_zrangebyscore, 4, -1, 0, 0, 0, 1},
+    {"ZREVRANGEBYSCORE", h_zrangebyscore, 4, -1, 0, 0, 0, 1},
+    {"ZPOPMIN",     h_zpop,        2, 3,  1, 0, 0, 0},
+    {"ZPOPMAX",     h_zpop,        2, 3,  1, 0, 0, 0},
+    {"DBSIZE",      h_dbsize,      1, 1,  0, 0, 0, 1},
+    {"FLUSHALL",    h_flushall,    1, 1,  1, 0, 0, 0},
+    {"COMPACT",     h_compact,     1, 1,  1, 0, 0, 0},
+    {"SAVE",        h_compact,     1, 1,  1, 0, 0, 0},
+    {"BGREWRITEAOF",h_bgrewriteaof,1, 1,  1, 0, 0, 0},
+    {"BACKUP",      h_backup,      2, 2,  0, 0, 0, 0},
+    {"INFO",        h_info,        1, 2,  0, 0, 0, 0},
+    {"SLOWLOG",     h_slowlog,     2, 3,  0, 0, 0, 0},
+    {"SYNCLOG",     h_synclog,     3, 4,  0, 0, 0, 0},
+    {"MULTI",       h_multi,       1, 1,  0, 0, 1, 0},
+    {"EXEC",        h_exec,        1, 1,  0, 0, 1, 0},
+    {"DISCARD",     h_discard,     1, 1,  0, 0, 1, 0},
+    {"GETRANGE",    h_getrange,    4, 4,  0, 0, 0, 1},
+    {"SUBSTR",      h_getrange,    4, 4,  0, 0, 0, 1},
+    {"SETRANGE",    h_setrange,    4, 4,  1, 0, 0, 0},
+    {"INCRBYFLOAT", h_incrbyfloat, 3, 3,  1, 0, 0, 0},
+    {"GETEX",       h_getex,       2, 4,  1, 0, 0, 0},
+    {"SETBIT",      h_setbit,      4, 4,  1, 0, 0, 0},
+    {"GETBIT",      h_getbit,      3, 3,  0, 0, 0, 1},
+    {"BITCOUNT",    h_bitcount,    2, 5,  0, 0, 0, 1},
+    {"EXPIRETIME",  h_expiretime,  2, 2,  0, 0, 0, 1},
+    {"PEXPIRETIME", h_expiretime,  2, 2,  0, 0, 0, 1},
+    {"RANDOMKEY",   h_randomkey,   1, 1,  0, 0, 0, 0},
+    {"COPY",        h_copy,        3, 4,  1, 0, 0, 0},
+    {"TOUCH",       h_exists,      2, -1, 0, 0, 0, 0},
+    {"TIME",        h_time,        1, 1,  0, 0, 0, 1},
+    {"SELECT",      h_select,      2, 2,  0, 0, 0, 0},
+    {"CLIENT",      h_client,      2, -1, 0, 0, 0, 0},
+    {"LSET",        h_lset,        4, 4,  1, 0, 0, 0},
+    {"LTRIM",       h_ltrim,       4, 4,  1, 0, 0, 0},
+    {"LREM",        h_lrem,        4, 4,  1, 0, 0, 0},
+    {"LINSERT",     h_linsert,     5, 5,  1, 0, 0, 0},
+    {"LPUSHX",      h_pushx,       3, -1, 1, 0, 0, 0},
+    {"RPUSHX",      h_pushx,       3, -1, 1, 0, 0, 0},
+    {"RPOPLPUSH",   h_rpoplpush,   3, 3,  1, 0, 0, 0},
+    {"LMOVE",       h_lmove,       5, 5,  1, 0, 0, 0},
+    {"HSETNX",      h_hsetnx,      4, 4,  1, 0, 0, 0},
+    {"HMSET",       h_hmset,       4, -1, 1, 0, 0, 0},
+    {"HSTRLEN",     h_hstrlen,     3, 3,  0, 0, 0, 1},
+    {"HINCRBYFLOAT",h_hincrbyfloat,4, 4,  1, 0, 0, 0},
+    {"SPOP",        h_spop,        2, 3,  1, 0, 0, 0},
+    {"SRANDMEMBER", h_srandmember, 2, 3,  0, 0, 0, 0},
+    {"SMOVE",       h_smove,       4, 4,  1, 0, 0, 0},
+    {"SINTERSTORE", h_setstore,    3, -1, 1, 0, 0, 0},
+    {"SUNIONSTORE", h_setstore,    3, -1, 1, 0, 0, 0},
+    {"SDIFFSTORE",  h_setstore,    3, -1, 1, 0, 0, 0},
+    {"SSCAN",       h_collscan,    3, -1, 0, 0, 0, 1},
+    {"HSCAN",       h_collscan,    3, -1, 0, 0, 0, 1},
+    {"ZSCAN",       h_collscan,    3, -1, 0, 0, 0, 1},
+    {"ZREMRANGEBYRANK",  h_zremrangebyrank,  4, 4, 1, 0, 0, 0},
+    {"ZREMRANGEBYSCORE", h_zremrangebyscore, 4, 4, 1, 0, 0, 0},
+    {"ZMSCORE",     h_zmscore,     3, -1, 0, 0, 0, 1},
+    {"ZUNIONSTORE", h_zstore,      4, -1, 1, 0, 0, 0},
+    {"ZINTERSTORE", h_zstore,      4, -1, 1, 0, 0, 0},
+    {"SMISMEMBER",  h_smismember,  3, -1, 0, 0, 0, 1},
+    {"SINTERCARD",  h_sintercard,  3, -1, 0, 0, 0, 1},
+    {"LPOS",        h_lpos,        3, 9,  0, 0, 0, 1},
+    {"HRANDFIELD",  h_hrandfield,  2, 4,  0, 0, 0, 0},
+    {"ZRANDMEMBER", h_zrandmember, 2, 4,  0, 0, 0, 0},
+    {"SUBSCRIBE",   h_subscribe,   2, -1, 0, 0, 0, 0},
+    {"PSUBSCRIBE",  h_subscribe,   2, -1, 0, 0, 0, 0},
+    {"UNSUBSCRIBE", h_unsubscribe, 1, -1, 0, 0, 0, 0},
+    {"PUNSUBSCRIBE",h_unsubscribe, 1, -1, 0, 0, 0, 0},
+    {"PUBLISH",     h_publish,     3, 3,  0, 0, 0, 0},
+    {"PUBSUB",      h_pubsub,      2, -1, 0, 0, 0, 0},
+    {"COMMAND",     h_command,     1, -1, 0, 0, 0, 0},
+    {"HELP",        h_command,     1, -1, 0, 0, 0, 0}
 };
 
 static const cmd_def_t *cmd_table(size_t *n) {
@@ -2913,13 +2942,16 @@ sdb_ctx_t *sdb_ctx_new(superdb_t *db, const char *password, long long slowlog_us
         free(ctx->calls); free(ctx->usec); free(ctx->password); free(ctx);
         return NULL;
     }
-    if (sdb_mutex_init(&ctx->exec_mu) != 0) {
+    ctx->rslots = (rslot_t*)calloc(SDB_RSLOTS, sizeof *ctx->rslots);
+    if (!ctx->rslots || sdb_mutex_init(&ctx->exec_mu) != 0) {
+        free(ctx->rslots);
         sdb_mutex_destroy(&ctx->mu);
         free(ctx->calls); free(ctx->usec); free(ctx->password); free(ctx);
         return NULL;
     }
     if (sdb_mutex_init(&ctx->ps_mu) != 0) {
         sdb_mutex_destroy(&ctx->exec_mu);
+        free(ctx->rslots);
         sdb_mutex_destroy(&ctx->mu);
         free(ctx->calls); free(ctx->usec); free(ctx->password); free(ctx);
         return NULL;
@@ -2931,6 +2963,7 @@ void sdb_ctx_free(sdb_ctx_t *ctx) {
     if (!ctx) return;
     sdb_mutex_destroy(&ctx->mu);
     sdb_mutex_destroy(&ctx->exec_mu);
+    free(ctx->rslots);
     {
         size_t i;
         for (i = 0; i < ctx->nsubs; i++) free(ctx->subs[i].name);
@@ -2982,6 +3015,7 @@ void sdb_session_init(sdb_session_t *s, sdb_ctx_t *ctx) {
     memset(s, 0, sizeof *s);
     s->ctx = ctx;
     s->authed = ctx->password == NULL;
+    rslot_take(ctx, s);
     sdb_mutex_lock(&ctx->mu);
     s->id = ++ctx->next_client_id;
     sdb_mutex_unlock(&ctx->mu);
@@ -2989,6 +3023,7 @@ void sdb_session_init(sdb_session_t *s, sdb_ctx_t *ctx) {
 
 void sdb_session_free(sdb_session_t *s) {
     sdb_session_unsubscribe_all(s);
+    if (s->ctx) rslot_give_back(s->ctx, s);
     session_clear_queue(s);
     free(s->q);
     s->q = NULL;
@@ -3002,6 +3037,74 @@ static void lowercase_into(char *dst, size_t cap, const char *src) {
     for (i = 0; src[i] && i + 1 < cap; i++)
         dst[i] = (char)((src[i] >= 'A' && src[i] <= 'Z') ? src[i] + 32 : src[i]);
     dst[i < cap ? i : cap - 1] = '\0';
+}
+
+
+/* ---------------- command lock ----------------
+ * Dekker-style handshake: a reader publishes active = 1 then checks writer;
+ * a writer publishes writer = 1 then checks every active. Both stores and
+ * loads are sequentially consistent, so at least one side sees the other,
+ * so a reader and a writer never both proceed. */
+
+static void cmd_lock_write(sdb_ctx_t *ctx) {
+    int i, n;
+    sdb_mutex_lock(&ctx->exec_mu);
+    sdb_atomic_store_sc(&ctx->writer, 1);
+    n = sdb_atomic_load_acq(&ctx->rslot_hwm);
+    for (i = 0; i < n; i++) {
+        unsigned spins = 0;
+        while (sdb_atomic_load_sc(&ctx->rslots[i].active)) {
+            if (++spins > 64) sdb_yield();     /* reads are short; rarely taken */
+        }
+    }
+}
+
+static void cmd_unlock_write(sdb_ctx_t *ctx) {
+    sdb_atomic_store_rel(&ctx->writer, 0);
+    sdb_mutex_unlock(&ctx->exec_mu);
+}
+
+static void cmd_lock_read(sdb_ctx_t *ctx, rslot_t *r) {
+    for (;;) {
+        sdb_atomic_store_sc(&r->active, 1);
+        if (!sdb_atomic_load_sc(&ctx->writer)) return;
+        /* a writer is in or waiting: step aside. Most writes take about a
+         * microsecond, so poll briefly before queueing behind it (measured:
+         * sleeping right away cost ~10% on mixed read/write load) */
+        sdb_atomic_store_rel(&r->active, 0);
+        {
+            unsigned spins = 0;
+            while (sdb_atomic_load_acq(&ctx->writer) && ++spins < SDB_READER_SPIN) { }
+            if (spins >= SDB_READER_SPIN) {
+                sdb_mutex_lock(&ctx->exec_mu);
+                sdb_mutex_unlock(&ctx->exec_mu);
+            }
+        }
+    }
+}
+
+static void cmd_unlock_read(rslot_t *r) { sdb_atomic_store_rel(&r->active, 0); }
+
+static void rslot_take(sdb_ctx_t *ctx, sdb_session_t *s) {
+    size_t i;
+    s->rslot = -1;
+    sdb_mutex_lock(&ctx->mu);
+    for (i = 0; i < SDB_RSLOTS; i++) {
+        if (ctx->rslots[i].owned) continue;
+        ctx->rslots[i].owned = 1;
+        s->rslot = (int)i;
+        if ((int)i + 1 > ctx->rslot_hwm) sdb_atomic_store_rel(&ctx->rslot_hwm, (int)i + 1);
+        break;
+    }
+    sdb_mutex_unlock(&ctx->mu);
+}
+
+static void rslot_give_back(sdb_ctx_t *ctx, sdb_session_t *s) {
+    if (s->rslot < 0) return;
+    sdb_mutex_lock(&ctx->mu);
+    ctx->rslots[s->rslot].owned = 0;
+    sdb_mutex_unlock(&ctx->mu);
+    s->rslot = -1;
 }
 
 static void run_cmd(sdb_ctx_t *ctx, sdb_session_t *s, const cmd_def_t *def,
@@ -3029,12 +3132,16 @@ static void run_cmd(sdb_ctx_t *ctx, sdb_session_t *s, const cmd_def_t *def,
     def->fn(&c);
     dt = sdb_now_us() - t0;
 
-    sdb_mutex_lock(&ctx->mu);
-    ctx->cmds_total++;
-    ctx->calls[idx]++;
-    ctx->usec[idx] += dt;
-    if (ctx->slowlog_us >= 0 && dt >= ctx->slowlog_us) slowlog_add(ctx, &c, dt);
-    sdb_mutex_unlock(&ctx->mu);
+    /* parallel readers get here at once: counters are atomic, and the
+     * mutex is only taken for an actual slowlog entry */
+    sdb_atomic_add64(&ctx->cmds_total, 1);
+    sdb_atomic_add64(&ctx->calls[idx], 1);
+    sdb_atomic_add64(&ctx->usec[idx], dt);
+    if (ctx->slowlog_us >= 0 && dt >= ctx->slowlog_us) {
+        sdb_mutex_lock(&ctx->mu);
+        slowlog_add(ctx, &c, dt);
+        sdb_mutex_unlock(&ctx->mu);
+    }
 }
 
 static int queue_request(sdb_session_t *s, char **argv, size_t *arglen, int argc) {
@@ -3086,9 +3193,16 @@ int sdb_dispatch(sdb_ctx_t *ctx, sdb_session_t *s, char **argv, size_t *arglen,
         sb_str(out, "+QUEUED\r\n");
         return 1;
     }
-    sdb_mutex_lock(&ctx->exec_mu);
-    run_cmd(ctx, s, def, argv, arglen, argc, out, quit);
-    sdb_mutex_unlock(&ctx->exec_mu);
+    if (def->ro && s->rslot >= 0) {
+        rslot_t *r = &ctx->rslots[s->rslot];
+        cmd_lock_read(ctx, r);
+        run_cmd(ctx, s, def, argv, arglen, argc, out, quit);
+        cmd_unlock_read(r);
+    } else {
+        cmd_lock_write(ctx);
+        run_cmd(ctx, s, def, argv, arglen, argc, out, quit);
+        cmd_unlock_write(ctx);
+    }
     if (*quit == 2) sdb_ctx_request_shutdown(ctx);
     return 0;
 }

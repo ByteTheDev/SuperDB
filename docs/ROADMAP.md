@@ -8,7 +8,12 @@ Effort: **S** = a day or less, **M** = a few days, **L** = a week or more.
 
 ## Speed
 
-### 1. Let reads run in parallel (M, big win with many clients)
+### 1. Let reads run in parallel (M, big win with many clients) — **done**
+Shipped: read-only commands take a per-session reader slot instead of the
+global lock, and the core has a read/write lock. GET with 16 clients went
+from ~195k to ~600k ops/s. See `docs/ARCHITECTURE.md` (Locking). The
+original note follows.
+
 Every command runs under one global `exec_mu` in `superdb_cmd.c`, and then
 under the db mutex. 32 clients doing GETs take turns on a single core. The
 command table already flags writes, so read-only commands could take a

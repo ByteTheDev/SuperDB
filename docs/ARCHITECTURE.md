@@ -48,6 +48,33 @@ client --RESP--> server.c --argv--> superdb_cmd --superdb_*--> superdb.c
 all, which is why it has fast dependency-free unit tests. The replica client in
 `src/net/superdb_repl.*` feeds primary log bytes into the same core.
 
+## Locking (parallel reads)
+
+Two layers, always taken in this order:
+
+1. **Command layer** (`superdb_cmd.c`): a big-reader lock. Every session owns
+   a cache-line-sized reader slot. A read-only command (the `ro` column of the
+   command table) sets its slot's `active` flag, checks the global `writer`
+   flag and runs; it touches no shared cache line, so reads on different
+   cores do not contend. Any other command takes `exec_mu`, sets `writer`,
+   and waits for every active slot to clear. Both sides use sequentially
+   consistent stores and loads (a Dekker handshake), so a reader and a writer
+   never both proceed. A reader that meets a writer clears its flag, polls
+   briefly (most writes take about a microsecond), then queues on `exec_mu`.
+   Multi-key reads such as `MGET` or `SUNION` therefore see one consistent
+   snapshot, and so do `MULTI`/`EXEC` blocks, which run as writes.
+2. **Core** (`superdb.c`): `rw` (a read/write lock that prefers writers where
+   the platform allows) plus the `lock` mutex. Writers take `rw` exclusive
+   and then `lock` (`sdb_lock`). Readers take only `rw` shared
+   (`sdb_rlock`), so threads embedding the library also read in parallel. A
+   read that finds an expired key drops back, takes the exclusive lock, and
+   looks again before deleting it (lazy expiry writes a DEL record).
+   `superdb_commit` takes only `lock`: the group-commit condition variable
+   needs a mutex, and it must not wait behind readers.
+
+Hit/miss and per-command counters are updated with atomics, so reads never
+need the mutex for statistics.
+
 ## Group commit
 
 `superdb_set_group_commit(db, 1)` makes writes append-only (no inline fsync);
@@ -68,7 +95,8 @@ socket with a non-blocking send (when nothing is queued or in flight) or
 appends them to the connection's outbound queue. Only the connection's own
 thread does blocking sends, so replies and messages never reorder. A
 subscribed connection polls with a 5 ms tick to flush its queue.
-Lock order: `exec_mu` -> `ps_mu` -> the connection's `out_mu`. A connection
+Lock order: `exec_mu` (or a reader slot) -> `ps_mu` -> the connection's
+`out_mu`. A connection
 calls `sdb_session_unsubscribe_all` before closing its socket; after that no
 publisher can reach it.
 
@@ -88,7 +116,8 @@ delta and appended before the atomic rename. `COMPACT` is still synchronous.
 - `superdb_int.h` owns the `struct superdb` layout. Only `superdb.c`,
   `superdb_store.c` and `superdb_log.c` may touch struct fields. Everyone else
   goes through the public API or the small `_locked` helpers.
-- `_locked` suffix = caller must hold the db mutex.
+- `_locked` suffix = caller must hold the db exclusively (`sdb_lock`).
+  Read paths that hold only `sdb_rlock` must not call helpers that mutate.
 - On-disk format is owned by `superdb_log.h` (`SDB_MAGIC`, record layout).
   It is SDB2 (since 2.0); SDB1 files are migrated in the replay path. Change it
   only with a version bump + migration.

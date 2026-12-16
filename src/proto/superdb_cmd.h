@@ -34,6 +34,7 @@ typedef struct sdb_session {
     sdb_push_fn push;           /* NULL = this connection cannot subscribe */
     void *push_ud;
     size_t nsubs;               /* channels + patterns subscribed (under ctx's pubsub lock) */
+    int rslot;                  /* reader slot for parallel reads, -1 = none */
 } sdb_session_t;
 
 /* password: NULL = no authentication. slowlog_us: log commands slower than
