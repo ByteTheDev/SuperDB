@@ -99,7 +99,9 @@ int sdb_thread_start(sdb_thread_t *t, sdb_thread_fn fn, void *arg) {
 }
 
 void sdb_thread_join(sdb_thread_t *t) {
-    if (t) pthread_join(*t, NULL);
+    if (!t || !*t) return;
+    pthread_join(*t, NULL);
+    *t = (sdb_thread_t)0; /* match Win32: prevent double-join */
 }
 
 void sdb_yield(void) { sched_yield(); }
